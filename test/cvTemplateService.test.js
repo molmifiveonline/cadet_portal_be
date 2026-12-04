@@ -50,7 +50,7 @@ async function uploadWorkbook(workbook, { archiveFails = false, photo } = {}) {
   const calls = [];
   const archives = [];
   const events = [];
-  const storedFiles = new Map();
+  const photoPaths = [];
   const connection = {
     async beginTransaction() { events.push('begin'); },
     async commit() { events.push('commit'); },
@@ -67,6 +67,7 @@ async function uploadWorkbook(workbook, { archiveFails = false, photo } = {}) {
       async updateCadet(id, data, transaction) {
         assert.equal(transaction, connection);
         calls.push({ id, data });
+        if (data.photo_path) photoPaths.push(path.join(__dirname, '..', data.photo_path));
       },
     },
     '../dao/cadetCvSubmissionDao': {
@@ -86,12 +87,8 @@ async function uploadWorkbook(workbook, { archiveFails = false, photo } = {}) {
     },
     '../dao/activityLogDao': { async createLog() {} },
     '../services/cvTemplateService': cvTemplate,
-    'node:path': path,
-    uuid: { v4: () => 'profile-photo' },
-    'node:fs': { promises: {
-      async writeFile(filename, bytes) { storedFiles.set(filename, bytes); },
-      async rm(filename) { storedFiles.delete(filename); },
-    } },
+    'node:fs': fs,
+    '../services/cadetPhotoService': require('../src/services/cadetPhotoService'),
   };
   const controllerPath = path.join(__dirname, '../src/controllers/cadetController.js');
   vm.runInNewContext(fs.readFileSync(controllerPath, 'utf8'), {
@@ -122,7 +119,7 @@ async function uploadWorkbook(workbook, { archiveFails = false, photo } = {}) {
     },
     ip: '127.0.0.1',
   }, res);
-  return { res, calls, archives, events, buffer, storedFiles, controller: controller.exports };
+  return { res, calls, archives, events, buffer, photoPaths, controller: controller.exports };
 }
 
 test('prefills the 29 new fields and uploads edits through the Cadet Profile update handler', async () => {
@@ -211,7 +208,7 @@ test('accepts previously emailed standard CVs and keeps Panama on its existing t
 });
 
 const pngPhoto = Buffer.from(
-  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jf2sAAAAASUVORK5CYII=',
+  'iVBORw0KGgoAAAANSUhEUgAAAAMAAAAFAQMAAAC6v8ThAAAAA1BMVEUAAP+KeNJXAAAAC0lEQVQI12NggAEAAAoAAef42voAAAAASUVORK5CYII=',
   'base64',
 );
 const photoUpload = { originalname: 'portrait.png', buffer: pngPhoto };
@@ -232,26 +229,27 @@ test('imports profile edits from an older CV without changing the existing photo
   }
 });
 
-test('saves a separate photo to Cadet Profile with the CV submission', async () => {
-  const { res, calls, archives, storedFiles } = await uploadWorkbook(await openWorkbook(), { photo: photoUpload });
+test('saves a separate photo to Cadet Profile with the CV submission', async (t) => {
+  const { res, calls, archives, photoPaths } = await uploadWorkbook(await openWorkbook(), { photo: photoUpload });
+  t.after(() => Promise.all(photoPaths.map((filename) => fs.promises.rm(filename, { force: true }))));
   assert.equal(res.statusCode, 200);
   assert.equal(res.body.cv_submission_id, 'cv-1');
   assert.equal(archives.length, 1);
-  assert.equal(calls[0].data.photo_path, '/uploads/profile-photo.png');
+  assert.match(calls[0].data.photo_path, /^\/uploads\/[a-f0-9-]+\.jpg$/);
   assert.equal(calls[0].data.photo_name, 'portrait.png');
-  assert.equal(calls[0].data.photo_mime_type, 'image/png');
+  assert.equal(calls[0].data.photo_mime_type, 'image/jpeg');
   assert.equal(calls[0].data.photo_data, null);
-  assert.deepEqual(storedFiles.get(path.resolve(__dirname, '../uploads/profile-photo.png')), pngPhoto);
+  assert.deepEqual((await fs.promises.readFile(photoPaths[0])).subarray(0, 3), Buffer.from([0xff, 0xd8, 0xff]));
 });
 
 test('rejects a non-image or oversized photo before saving the CV or touching the profile', async () => {
   const workbook = await openWorkbook();
-  for (const buffer of [Buffer.from('<svg/>'), Buffer.alloc(constants.MAX_FILE_SIZE.IMAGE + 1)]) {
-    const { res, calls, archives, storedFiles } = await uploadWorkbook(workbook, { photo: { ...photoUpload, buffer } });
-    assert.equal(res.statusCode, 400);
+  for (const [buffer, status] of [[Buffer.from('Not a picture'), 400], [Buffer.alloc(constants.MAX_FILE_SIZE.CADET_PHOTO + 1), 413]]) {
+    const { res, calls, archives, photoPaths } = await uploadWorkbook(workbook, { photo: { ...photoUpload, buffer } });
+    assert.equal(res.statusCode, status);
     assert.equal(calls.length, 0);
     assert.equal(archives.length, 0);
-    assert.equal(storedFiles.size, 0);
+    assert.equal(photoPaths.length, 0);
   }
 });
 
@@ -276,10 +274,11 @@ test('archives the exact uploaded workbook, previews submitted fields and scopes
 
 test('rolls back the profile and cleans up the new photo when the original CV cannot be archived', async () => {
   const workbook = await openWorkbook();
-  const { res, events, calls, archives, storedFiles } = await uploadWorkbook(workbook, { archiveFails: true, photo: photoUpload });
+  const { res, events, calls, archives, photoPaths } = await uploadWorkbook(workbook, { archiveFails: true, photo: photoUpload });
   assert.equal(res.statusCode, 500);
   assert.deepEqual(events, ['begin', 'rollback', 'release']);
   assert.equal(calls.length, 0);
   assert.equal(archives.length, 0);
-  assert.equal(storedFiles.size, 0);
+  assert.equal(photoPaths.length, 1);
+  await assert.rejects(fs.promises.access(photoPaths[0]), { code: 'ENOENT' });
 });

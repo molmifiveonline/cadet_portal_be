@@ -50,8 +50,8 @@ const setup = (current = cadets, expectedQueue = 'assessment') => {
     './schemaCompatibilityService': { async getTableColumns(table) {
       const columns = fieldModule.fields.filter((field) => field.table === table)
         .map((field) => field.kind === 'parameter' ? 'evaluation_parameters' : field.key);
-      if (table === 'assessments') columns.push('calculated_score');
-      if (table === 'interviews') columns.push('interviewers', 'panel_members', 'total_score');
+      if (table === 'assessments') columns.push('calculated_score', 'assessment_date');
+      if (table === 'interviews') columns.push('interviewers', 'panel_members', 'total_score', 'interview_date');
       if (table === 'cadets') columns.push('workflow_phase', 'workflow_result', 'workflow_updated_at', 'rejection_stage', 'status');
       return new Set(columns);
     } },
@@ -224,6 +224,53 @@ test('reimport fixes a previously saved pending decision and preserves an untouc
   assert.equal(result.skipped, 1);
   const writes = events.filter(Array.isArray).map(([, args]) => args);
   assert.deepEqual(JSON.parse(JSON.stringify(writes)), [['assessments', { status: 'pass' }, 'assessment-1']]);
+});
+
+test('applies the footer date to both records for every cadet from either queue', async () => {
+  const expected = '2026-12-04';
+  for (const [queue, value] of [['assessment', new Date(`${expected}T00:00:00.000Z`)], ['interview', '04/12/2026']]) {
+    const { importWorkbook, events } = setup(cadets, queue);
+    const buffer = await editWorkbook((sheet) => { sheet.getCell('AE14').value = value; }, cadets, queue);
+    assert.equal((await importWorkbook(drive.id, buffer)).updated, 2);
+    const writes = events.filter(Array.isArray).map(([, [table, patch]]) => [table, patch.assessment_date || patch.interview_date]);
+    assert.deepEqual(writes, [['assessments', expected], ['interviews', expected], ['assessments', expected], ['interviews', expected]]);
+  }
+});
+
+test('prefills a shared date and leaves saved dates alone when the footer is untouched or blank', async () => {
+  const date = '2026-12-04';
+  const exported = cadets.map((cadet) => ({ ...cadet, assessment_date: date, interview_date: date }));
+  const current = [{ ...exported[0], interview_date: '2026-12-05' }, exported[1]];
+  const { importWorkbook, events } = setup(current);
+  for (const clear of [false, true]) {
+    const buffer = await editWorkbook((sheet) => {
+      const footer = sheet.getCell('AE14');
+      assert.equal(footer.value.toISOString(), `${date}T00:00:00.000Z`);
+      if (clear) footer.value = null;
+    }, exported);
+    assert.equal((await importWorkbook(drive.id, buffer)).updated, 0);
+  }
+  assert.equal(events.filter(Array.isArray).length, 0);
+});
+
+test('reports invalid dates on the footer row and protects a date saved after download', async () => {
+  const current = [{ ...cadets[0], interview_date: '2026-12-05' }, cadets[1]];
+  const { importWorkbook, events } = setup(current);
+  const invalid = await editWorkbook((sheet) => { sheet.getCell('AE14').value = '31-02-2026'; });
+  await assert.rejects(importWorkbook(drive.id, invalid), (error) => {
+    assert.equal(error.status, 422);
+    assert.equal(error.errors[0].row, 14);
+    assert.equal(error.errors[0].field, 'Date');
+    return true;
+  });
+  const edited = await editWorkbook((sheet) => { sheet.getCell('AE14').value = '2026-12-04'; });
+  await assert.rejects(importWorkbook(drive.id, edited), (error) => {
+    assert.equal(error.status, 422);
+    assert.equal(error.errors[0].row, 9);
+    assert.equal(error.errors[0].field, 'Interview Date');
+    return true;
+  });
+  assert.deepEqual(events, ['begin', 'rollback', 'release']);
 });
 
 test('rejects an invalid decision and preserves a decision changed since an untouched download', async () => {

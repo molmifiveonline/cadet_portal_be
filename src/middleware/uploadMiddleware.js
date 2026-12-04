@@ -103,4 +103,10 @@ upload.memory = multer({
   limits: memoryUploadLimits,
 });
 
+upload.cadetPhoto = multer({
+  storage: multer.memoryStorage(),
+  // Multer rejects files at its limit, so leave room for an exact 2 MB photo.
+  limits: { fileSize: MAX_FILE_SIZE.CADET_PHOTO + 1 },
+});
+
 module.exports = upload;

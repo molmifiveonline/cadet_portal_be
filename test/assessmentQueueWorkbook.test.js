@@ -124,6 +124,10 @@ test('assessment export preserves the template and formats rows beyond the demo'
     assert.equal(sheet.getCell(`W${row}`).isMerged, false);
   }
   assert.equal(sheet.getCell('AD42').value, 'DATE :');
+  assert.equal(sheet.getCell('AE42').value, null);
+  assert.equal(sheet.getCell('AE42').numFmt, 'dd-mm-yyyy');
+  assert.equal(sheet.getCell('AE42').protection.locked, false);
+  assert.equal(sheet.getCell('AE42').dataValidation.type, 'date');
   assert.equal(sheet.getCell('I40').master.address, 'C40');
   assert.equal(sheet.getCell('I41').master.address, 'C41');
   assert.equal(sheet.getCell('I42').master.address, 'C42');
