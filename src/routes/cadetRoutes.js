@@ -10,6 +10,7 @@ const {
   getInstitutePendingRequestSummary,
   getShortlistStats,
   updateCadet,
+  previewCadetPhoto,
   uploadCadetCvTemplate,
   listCadetCvSubmissions,
   previewCadetCvSubmission,
@@ -18,7 +19,7 @@ const {
   deleteCadet,
 } = require('../controllers/cadetController');
 const { authMiddleware } = require('../middleware/authMiddleware');
-const { requirePermission } = require('../middleware/permissionMiddleware');
+const { requirePermission, requireAnyPermission } = require('../middleware/permissionMiddleware');
 const {
   blockInstitute,
   isInstituteUser,
@@ -34,6 +35,7 @@ const allowInstituteOrPermission = (module, action) => async (req, res, next) =>
 
   return requirePermission(module, action)(req, res, next);
 };
+const canPreparePhoto = requireAnyPermission([['cadets', 'create'], ['cadets', 'edit']]);
 
 // All routes are scoped to /api/cadets by index.js
 
@@ -49,8 +51,16 @@ router.post(
   '/',
   authMiddleware,
   requirePermission('cadets', 'create'),
-  upload.single('photo'),
+  upload.cadetPhoto.single('photo'),
   createCadet,
+);
+
+router.post(
+  '/photo-preview',
+  authMiddleware,
+  (req, res, next) => isInstituteUser(req.user) ? next() : canPreparePhoto(req, res, next),
+  upload.cadetPhoto.single('photo'),
+  previewCadetPhoto,
 );
 
 router.post(
@@ -122,7 +132,7 @@ router.put(
   allowInstituteOrPermission('cadets', 'edit'),
   requireInstituteCadetOwnership('id'),
   requireInstitutePendingDetailEditAccess('id'),
-  upload.single('photo'),
+  upload.cadetPhoto.single('photo'),
   updateCadet,
 );
 

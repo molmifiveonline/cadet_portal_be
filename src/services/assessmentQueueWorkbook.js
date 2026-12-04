@@ -5,6 +5,7 @@ const {
   getInterviewPanel, panelSnapshotColumn, panelSnapshotHeading,
   assessmentDecision, readStoredAssessmentDecision,
   interviewDecision, readStoredInterviewDecision,
+  queueDate, parseQueueDate,
 } = require('./assessmentQueueFields');
 
 const templatePath = path.join(__dirname, '../templates/assessment-queue.xlsx');
@@ -17,7 +18,7 @@ const getAssessmentQueueFilename = ({ institute_name, year }, queue = 'assessmen
   return [institute, year, label].filter(Boolean).join(' - ') + '.xlsx';
 };
 
-const addInterviewerFooter = (sheet, lastCadetRow, panel) => {
+const addInterviewerFooter = (sheet, lastCadetRow, panel, sharedDate) => {
   sheet.getRow(lastCadetRow + 1).height = 11.25;
   const ordinals = ['1ST', '2ND', '3RD'];
   const rowCount = Math.max(ordinals.length, panel.length);
@@ -36,7 +37,9 @@ const addInterviewerFooter = (sheet, lastCadetRow, panel) => {
       ['L', 'S', member?.designation || null],
     ];
     if (index === rowCount - 1) {
-      fields.push(['AD', 'AD', 'DATE :'], ['AE', 'AI']);
+      fields.push([queueDate.labelColumn, queueDate.labelColumn, queueDate.label], [
+        queueDate.valueColumn, 'AI', sharedDate ? new Date(`${sharedDate}T00:00:00.000Z`) : null,
+      ]);
     }
 
     for (const [start, end, value] of fields) {
@@ -46,6 +49,22 @@ const addInterviewerFooter = (sheet, lastCadetRow, panel) => {
       cell.font = { name: 'Arial Narrow', size: 10 };
       cell.alignment = { vertical: 'middle', horizontal: 'left' };
       cell.protection = { locked: false };
+    }
+    if (index === rowCount - 1) {
+      const dateCell = sheet.getCell(`${queueDate.valueColumn}${row}`);
+      dateCell.numFmt = 'dd-mm-yyyy';
+      dateCell.dataValidation = {
+        type: 'date',
+        operator: 'between',
+        allowBlank: true,
+        formulae: [new Date('1900-01-01T00:00:00.000Z'), new Date('9999-12-31T00:00:00.000Z')],
+        showInputMessage: true,
+        promptTitle: 'Assessment and Interview Date',
+        prompt: 'Enter one date for the assessment and interview of all listed cadets.',
+        showErrorMessage: true,
+        errorStyle: 'stop',
+        error: 'Enter a valid date in DD-MM-YYYY format.',
+      };
     }
   }
 
@@ -137,6 +156,13 @@ const buildAssessmentQueueWorkbook = async (drive, cadets, queue = 'assessment')
   const snapshot = workbook.addWorksheet(snapshotSheetName, { state: 'veryHidden' });
   snapshot.getCell('A1').value = String(drive.id ?? '');
   snapshot.getCell('B1').value = queue;
+  const dateSnapshotColumn = panelSnapshotColumn + 2;
+  const firstDate = parseQueueDate(cadets[0]?.assessment_date);
+  const sharedDate = firstDate && cadets.every((cadet) =>
+    queueDate.fields.every(([, key]) => parseQueueDate(cadet[key]) === firstDate),
+  ) ? firstDate : null;
+  snapshot.getCell(1, dateSnapshotColumn).value = queueDate.snapshotHeading;
+  snapshot.getCell(1, dateSnapshotColumn + 1).value = sharedDate;
   const driveDetails = [drive.drive_name, drive.course_type].filter(Boolean);
   sheet.getCell('A1').value = driveDetails.join(' · ');
   const title = drive.course_type === 'Engine'
@@ -221,9 +247,12 @@ const buildAssessmentQueueWorkbook = async (drive, cadets, queue = 'assessment')
       formula: `+AB${row.number}/${grandTotalMax}`,
       result: grandTotal / grandTotalMax,
     };
-    snapshot.addRow([row.getCell('C').value, ...fields.map(({ column, kind }) =>
+    const snapshotRow = snapshot.addRow([row.getCell('C').value, ...fields.map(({ column, kind }) =>
       kind === 'calculated' ? null : row.getCell(column).value,
     )]);
+    queueDate.fields.forEach(([, key], offset) => {
+      snapshotRow.getCell(dateSnapshotColumn + offset).value = parseQueueDate(cadet[key]);
+    });
   });
 
   const lastRow = Math.max(firstCadetRow, firstCadetRow + cadets.length - 1);
@@ -233,7 +262,7 @@ const buildAssessmentQueueWorkbook = async (drive, cadets, queue = 'assessment')
     snapshot.getCell(index + 2, panelSnapshotColumn).value = name;
     snapshot.getCell(index + 2, panelSnapshotColumn + 1).value = designation;
   });
-  const lastPrintRow = addInterviewerFooter(sheet, lastRow, panel);
+  const lastPrintRow = addInterviewerFooter(sheet, lastRow, panel, sharedDate);
   sheet.pageSetup.printArea = `A1:AJ${lastPrintRow}`;
   sheet.pageSetup.fitToHeight = 0;
   return workbook.xlsx.writeBuffer();

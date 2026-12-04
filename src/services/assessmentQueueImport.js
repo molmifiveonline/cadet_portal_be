@@ -11,6 +11,7 @@ const {
   parseAssessmentDecision, readStoredAssessmentDecision,
   interviewDecision, parseInterviewDecision, readStoredInterviewDecision,
   normalizeInterviewerName, readCadetInterviewers, getInterviewPanel,
+  queueDate, parseQueueDate,
 } = require('./assessmentQueueFields');
 
 class AssessmentImportError extends Error {
@@ -55,18 +56,26 @@ const parseImportWorkbook = async (buffer, driveId) => {
   const originals = snapshot ? new Map() : null;
   const panelSnapshotColumn = workbookFields.length + 2;
   const hasPanelSnapshot = snapshot?.getCell(1, panelSnapshotColumn).value === panelSnapshotHeading;
+  const dateSnapshotColumn = panelSnapshotColumn + 2;
+  const originalDates = snapshot?.getCell(1, dateSnapshotColumn).value === queueDate.snapshotHeading ? new Map() : null;
+  const originalDate = originalDates && parseQueueDate(snapshot.getCell(1, dateSnapshotColumn + 1).value);
   if (snapshot) {
     if (snapshot.getCell('A1').value !== driveId) {
       throw new AssessmentImportError('This workbook was downloaded for a different recruitment drive.');
     }
     snapshot.eachRow((row, number) => {
       const id = normalizeId(row.getCell(1).value);
-      if (number > 1 && id) originals.set(id, workbookFields.map((_, i) => row.getCell(i + 2).value));
+      if (number <= 1 || !id) return;
+      originals.set(id, workbookFields.map((_, i) => row.getCell(i + 2).value));
+      if (originalDates) {
+        originalDates.set(id, queueDate.fields.map((_, i) => parseQueueDate(row.getCell(dateSnapshotColumn + i).value)));
+      }
     });
   }
 
   const rows = [];
   const panelRows = [];
+  const dateEntries = [];
   sheet.eachRow((row, number) => {
     if (number < firstCadetRow) return;
     const labelCell = row.getCell('B');
@@ -74,6 +83,10 @@ const parseImportWorkbook = async (buffer, driveId) => {
     const panelLabel = typeof name === 'string' &&
       /^NAME OF (?:(\d+)(?:ST|ND|RD) INTERVIEWER|INTERVIEWER (\d+))\s*:/i.exec(name);
     if (panelLabel) {
+      if (normalizeHeading(row.getCell(queueDate.labelColumn).value) === normalizeHeading(queueDate.label)) {
+        const value = row.getCell(queueDate.valueColumn).value;
+        if (!isEmpty(value)) dateEntries.push({ number, value });
+      }
       const position = Number(panelLabel[1] || panelLabel[2]) + 1;
       const nameCell = row.getCell('C');
       const originalRow = hasPanelSnapshot && position <= snapshot.rowCount ? snapshot.getRow(position) : null;
@@ -95,8 +108,18 @@ const parseImportWorkbook = async (buffer, driveId) => {
   });
   if (!rows.length) throw new AssessmentImportError('The workbook contains no cadet rows.');
   if (rows.length > 10000) throw new AssessmentImportError('The workbook exceeds the 10,000-row import limit.');
+  const enteredDate = dateEntries[0];
+  const parsedDate = enteredDate && parseQueueDate(enteredDate.value, workbook.properties.date1904);
+  if (dateEntries.length > 1 || (enteredDate && !parsedDate)) {
+    throw new AssessmentImportError('Fix the Excel row errors and upload the file again.', 422, [
+      { row: enteredDate.number, field: 'Date', message: dateEntries.length > 1
+        ? 'Enter one date in the workbook footer.'
+        : 'Enter a valid date in DD-MM-YYYY format.' },
+    ]);
+  }
   const queue = snapshot?.getCell('B1').value === 'interview' ? 'interview' : 'assessment';
-  return { rows, originals, panelRows, queue, workbookFields };
+  const dateEdit = parsedDate && parsedDate !== originalDate ? { number: enteredDate.number, date: parsedDate } : null;
+  return { rows, originals, panelRows, queue, workbookFields, dateEdit, originalDates };
 };
 
 const parseMark = (value) => {
@@ -177,7 +200,7 @@ const mergePanelEdits = (cadet, edits, updates, errors) => {
   updates.panel_members = panelMembers;
 };
 
-const validateRows = ({ rows, originals, panelRows, queue, workbookFields }, cadets, schema) => {
+const validateRows = ({ rows, originals, panelRows, queue, workbookFields, dateEdit, originalDates }, cadets, schema) => {
   const cadetsById = new Map(cadets.map((cadet) => [normalizeId(cadet.cadet_unique_id || cadet.id), cadet]));
   const seen = new Map();
   const errors = [];
@@ -212,6 +235,20 @@ const validateRows = ({ rows, originals, panelRows, queue, workbookFields }, cad
     const parameters = storedParameters && typeof storedParameters === 'object' && !Array.isArray(storedParameters)
       ? { ...storedParameters } : {};
     const updates = { cadets: {}, assessments: {}, interviews: {} };
+    if (dateEdit) {
+      const savedDates = originalDates?.get(id);
+      queueDate.fields.forEach(([table, key, label], index) => {
+        const current = parseQueueDate(cadet[key]);
+        if (current === dateEdit.date) return;
+        if (!schema[table].has(key)) {
+          addError(dateEdit, label, 'This field is unavailable for import on this installation.');
+        } else if (savedDates && current !== savedDates[index]) {
+          addError(row, label, `The date changed after download. Download a fresh workbook and reapply the date from row ${dateEdit.number}.`);
+        } else {
+          updates[table][key] = dateEdit.date;
+        }
+      });
+    }
     let parameterChanged = false;
     workbookFields.forEach(({ label, table, key, source, kind }, index) => {
       const value = row.values[index];

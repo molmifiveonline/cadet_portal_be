@@ -657,6 +657,7 @@ const getDriveAssessmentExportCadets = async (driveId, { connection, queue = 'as
   const hasInterviewScores = await hasColumn('interviews', 'evaluation_parameters');
   const hasInterviewers = await hasColumn('interviews', 'interviewers');
   const hasAssessmentDecision = await hasColumn('assessments', 'mark_for_interview');
+  const hasAssessmentDate = await hasColumn('assessments', 'assessment_date');
   const hasInterviewDecision = await hasColumn('interviews', 'final_decision');
 
   const [rows] = await (connection || db).query(
@@ -664,6 +665,8 @@ const getDriveAssessmentExportCadets = async (driveId, { connection, queue = 'as
       ${academicSelect.join(', ')},
       a.ces_test, a.ces_test_2, a.english_test, a.essay_writing_mark,
       a.remarks AS assessment_remarks, a.status AS assessment_status,
+      ${hasAssessmentDate ? "DATE_FORMAT(a.assessment_date, '%Y-%m-%d')" : 'NULL'} AS assessment_date,
+      DATE_FORMAT(iv.interview_date, '%Y-%m-%d') AS interview_date,
       ${hasAssessmentDecision ? 'a.mark_for_interview' : 'NULL'} AS mark_for_interview,
       ${hasInterviewScores ? 'iv.evaluation_parameters' : 'NULL'} AS interview_scores,
       iv.evaluation_score AS interview_score,
@@ -828,23 +831,6 @@ const deleteCadet = async (id) => {
   await db.query('DELETE FROM cadets WHERE id = ?', [id]);
 };
 
-const saveCadetPhoto = async (cadetId, photoBuffer, mimeType, photoName) => {
-  await db.query(
-    'UPDATE cadets SET photo_data = NULL, photo_mime_type = ?, photo_name = ? WHERE id = ?',
-    [mimeType, photoName, cadetId],
-  );
-};
-
-const getMaxAllowedPacket = async () => {
-  try {
-    const [rows] = await db.query("SHOW VARIABLES LIKE 'max_allowed_packet'");
-    const value = Number(rows?.[0]?.Value);
-    return Number.isFinite(value) ? value : null;
-  } catch (error) {
-    return null;
-  }
-};
-
 const getCadetPhoto = async (cadetId) => {
   const [rows] = await db.query(
     'SELECT photo_data, photo_mime_type FROM cadets WHERE id = ?',
@@ -937,8 +923,6 @@ module.exports = {
   updateCadet,
   bulkUpdateCadets,
   deleteCadet,
-  saveCadetPhoto,
-  getMaxAllowedPacket,
   getCadetPhoto,
   canEditPendingDetails,
   getInstituteAcademicRequestCadets,

@@ -1,6 +1,4 @@
 const fs = require('node:fs');
-const path = require('node:path');
-const { v4: uuidv4 } = require('uuid');
 const cadetDao = require('../dao/cadetDao');
 const cadetCvSubmissionDao = require('../dao/cadetCvSubmissionDao');
 const db = require('../config/database');
@@ -15,7 +13,6 @@ const {
   DEFAULT_PAGE_SIZE,
   ROLES,
   EXCEL_HEADER_KEYWORDS,
-  MAX_FILE_SIZE,
   SUBMISSION_STATUS,
 } = require('../config/constants');
 const { DISPLAY_STATUS, WORKFLOW_PHASES } = require('../services/recruitmentWorkflowService');
@@ -29,6 +26,7 @@ const {
   validateExcelGenderFields,
 } = require('../services/excelImportService');
 const { parseCadetCvTemplate, previewCadetCvTemplate } = require('../services/cvTemplateService');
+const { CadetPhotoError, normalizeCadetPhoto, validateCadetPhotoSize, withCadetPhoto } = require('../services/cadetPhotoService');
 const {
   getEmailValidationMessage,
   getPhoneValidationMessage,
@@ -45,24 +43,6 @@ const sanitizeAndValidateCadetPhone = (cadetData) => {
 const validateCadetEmail = (cadetData) => {
   if (!cadetData || cadetData.email_id === undefined) return '';
   return getEmailValidationMessage(cadetData.email_id);
-};
-
-const formatBytesAsMb = (bytes) => (bytes / (1024 * 1024)).toFixed(1);
-
-const validatePhotoPacketSize = async (file) => {
-  if (!file || !file.size) return null;
-
-  const maxAllowedPacket = await cadetDao.getMaxAllowedPacket();
-  if (!maxAllowedPacket) return null;
-
-  const packetHeadroomBytes = 64 * 1024;
-  const maxSafePhotoSize = Math.max(0, maxAllowedPacket - packetHeadroomBytes);
-
-  if (file.size > maxSafePhotoSize) {
-    return `Photo is too large for the database upload limit. Please upload an image smaller than ${formatBytesAsMb(maxSafePhotoSize)} MB.`;
-  }
-
-  return null;
 };
 
 const getAllCadets = async (req, res) => {
@@ -430,6 +410,7 @@ const createCadet = async (req, res) => {
     delete cadetData.photo_data;
     delete cadetData.photo_mime_type;
     delete cadetData.photo_name;
+    delete cadetData.photo_path;
     delete cadetData.created_at;
     delete cadetData.is_shortlisted;
     delete cadetData.declaration_accepted;
@@ -459,26 +440,9 @@ const createCadet = async (req, res) => {
       }
     }
 
-    if (req.file && req.file.size > 0) {
-      const photoValidationMessage = await validatePhotoPacketSize(req.file);
-      if (photoValidationMessage) {
-        return res.status(413).json({ message: photoValidationMessage });
-      }
-    }
-
-    const newCadetId = await cadetDao.createCadet(cadetData);
-
-    if (req.file && req.file.size > 0) {
-      await cadetDao.saveCadetPhoto(
-        newCadetId,
-        null,
-        req.file.mimetype,
-        req.file.originalname,
-      );
-
-      const photoPath = `/uploads/${req.file.filename}`;
-      await cadetDao.updateCadet(newCadetId, { photo_path: photoPath });
-    }
+    const newCadetId = await withCadetPhoto(req.file, (photo) =>
+      cadetDao.createCadet({ ...cadetData, ...photo }),
+    );
 
     if (req.user && req.user.id) {
       await activityLogDao.createLog(
@@ -494,17 +458,8 @@ const createCadet = async (req, res) => {
       data: { id: newCadetId },
     });
   } catch (error) {
+    if (error instanceof CadetPhotoError) return res.status(error.statusCode).json({ message: error.message });
     console.error('Create Cadet Error:', error);
-    if (
-      error.code === 'ER_NET_PACKET_TOO_LARGE' ||
-      error.message?.includes('max_allowed_packet')
-    ) {
-      return res.status(413).json({
-        message:
-          'Photo is too large for the database upload limit. Please upload a smaller image.',
-        error: error.message,
-      });
-    }
 
     res
       .status(500)
@@ -528,6 +483,7 @@ const updateCadet = async (req, res) => {
     delete cadetData.photo_data;
     delete cadetData.photo_mime_type;
     delete cadetData.photo_name;
+    delete cadetData.photo_path;
     delete cadetData.created_at;
     delete cadetData.is_shortlisted;
     delete cadetData.declaration_accepted;
@@ -587,22 +543,6 @@ const updateCadet = async (req, res) => {
       return res.status(400).json({ message: emailValidationMessage });
     }
 
-    if (req.file && req.file.size > 0) {
-      const photoValidationMessage = await validatePhotoPacketSize(req.file);
-      if (photoValidationMessage) {
-        return res.status(413).json({ message: photoValidationMessage });
-      }
-
-      await cadetDao.saveCadetPhoto(
-        id,
-        null,
-        req.file.mimetype,
-        req.file.originalname,
-      );
-      photoPath = `/uploads/${req.file.filename}`;
-      cadetData = { ...cadetData, photo_path: photoPath };
-    }
-
     // Check if mandatory fields are filled
     const mandatoryFields = [
       'name_as_in_indos_cert',
@@ -630,7 +570,7 @@ const updateCadet = async (req, res) => {
       cadetData.institute_detail_filled = 0;
     }
 
-    await cadetDao.updateCadet(id, cadetData);
+    await withCadetPhoto(req.file, (photo) => cadetDao.updateCadet(id, { ...cadetData, ...photo }));
 
     if (req.user && req.user.id) {
       await activityLogDao.createLog(
@@ -643,17 +583,8 @@ const updateCadet = async (req, res) => {
 
     res.json({ message: 'Cadet updated successfully' });
   } catch (error) {
+    if (error instanceof CadetPhotoError) return res.status(error.statusCode).json({ message: error.message });
     console.error('Update Cadet Error:', error);
-    if (
-      error.code === 'ER_NET_PACKET_TOO_LARGE' ||
-      error.message?.includes('max_allowed_packet')
-    ) {
-      return res.status(413).json({
-        message:
-          'Photo is too large for the database upload limit. Please upload a smaller image.',
-        error: error.message,
-      });
-    }
 
     res
       .status(500)
@@ -661,13 +592,12 @@ const updateCadet = async (req, res) => {
   }
 };
 
-const cvPhotoTypes = [
-  { mimeType: 'image/jpeg', extension: '.jpg', signature: Buffer.from([0xff, 0xd8, 0xff]) },
-  { mimeType: 'image/png', extension: '.png', signature: Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]) },
-];
+const previewCadetPhoto = async (req, res) => {
+  const image = await normalizeCadetPhoto(req.file);
+  return res.set('Cache-Control', 'private, no-store').type('jpeg').send(image);
+};
 
 const uploadCadetCvTemplate = async (req, res) => {
-  let stagedPhotoPath;
   try {
     const { id } = req.params;
     const file = req.files?.file?.[0];
@@ -701,15 +631,7 @@ const uploadCadetCvTemplate = async (req, res) => {
       }
     }
 
-    if (photo && photo.buffer.length > MAX_FILE_SIZE.IMAGE) {
-      return res.status(400).json({ message: 'Cadet photos must be 5 MB or smaller.' });
-    }
-    const photoType = photo && cvPhotoTypes.find(({ signature }) =>
-      photo.buffer.subarray(0, signature.length).equals(signature),
-    );
-    if (photo && !photoType) {
-      return res.status(400).json({ message: 'Choose a valid JPG or PNG cadet photo.' });
-    }
+    if (photo) validateCadetPhotoSize(photo);
 
     const institute = await instituteDao.getInstituteById(existingCadet.institute_id);
     const fileBuffer = file.buffer;
@@ -738,21 +660,8 @@ const uploadCadetCvTemplate = async (req, res) => {
       (field) => updatedCadet[field] !== null && updatedCadet[field] !== '',
     );
 
-    const profilePhoto = {};
-    if (photo) {
-      const filename = `${uuidv4()}${photoType.extension}`;
-      stagedPhotoPath = path.join(__dirname, '../../uploads', filename);
-      await fs.promises.writeFile(stagedPhotoPath, photo.buffer, { flag: 'wx' });
-      Object.assign(profilePhoto, {
-        photo_path: `/uploads/${filename}`,
-        photo_data: null,
-        photo_mime_type: photoType.mimeType,
-        photo_name: photo.originalname,
-      });
-    }
-
     await Promise.all([cadetCvSubmissionDao.ensureSupport(), warmCache()]);
-    const cvSubmissionId = await withTransaction(db, async (connection) => {
+    const cvSubmissionId = await withCadetPhoto(photo, (profilePhoto) => withTransaction(db, async (connection) => {
       await cadetDao.updateCadet(id, {
         ...data,
         ...profilePhoto,
@@ -773,8 +682,7 @@ const uploadCadetCvTemplate = async (req, res) => {
         filename: file.originalname || 'Submitted CV.xlsx',
         buffer: fileBuffer,
       }, connection);
-    });
-    stagedPhotoPath = null;
+    }));
 
     if (req.user && req.user.id) {
       await activityLogDao.createLog(
@@ -792,11 +700,7 @@ const uploadCadetCvTemplate = async (req, res) => {
       cv_submission_id: cvSubmissionId,
     });
   } catch (error) {
-    if (stagedPhotoPath && error.code !== 'EEXIST') {
-      await fs.promises.rm(stagedPhotoPath, { force: true }).catch((cleanupError) => {
-        console.error('Failed to clean up unsubmitted cadet photo:', cleanupError);
-      });
-    }
+    if (error instanceof CadetPhotoError) return res.status(error.statusCode).json({ message: error.message });
     console.error('Upload Cadet CV Template Error:', error);
     res.status(500).json({
       success: false,
@@ -888,6 +792,7 @@ module.exports = {
   getShortlistStats,
   createCadet,
   updateCadet,
+  previewCadetPhoto,
   uploadCadetCvTemplate,
   listCadetCvSubmissions,
   previewCadetCvSubmission,

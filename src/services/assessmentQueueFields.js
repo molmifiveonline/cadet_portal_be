@@ -1,5 +1,35 @@
 const { readInterviewJson } = require('./interviewScoreService');
 
+const queueDate = {
+  label: 'DATE :', labelColumn: 'AD', valueColumn: 'AE', snapshotHeading: 'Shared date',
+  fields: [
+    ['assessments', 'assessment_date', 'Assessment Date'],
+    ['interviews', 'interview_date', 'Interview Date'],
+  ],
+};
+
+const parseQueueDate = (value, date1904 = false) => {
+  let isoDate;
+  if (value instanceof Date && Number.isFinite(value.getTime())) {
+    isoDate = value.toISOString().slice(0, 10);
+  } else if (typeof value === 'number' && Number.isInteger(value)) {
+    if (value < (date1904 ? 0 : 1) || value > 2958465 || (!date1904 && value === 60)) return null;
+    const offset = date1904 ? 24107 : value < 60 ? 25568 : 25569;
+    isoDate = new Date((value - offset) * 86400000).toISOString().slice(0, 10);
+  } else if (typeof value === 'string') {
+    const text = value.trim();
+    if (/^\d{4}-\d{2}-\d{2}$/.test(text)) {
+      isoDate = text;
+    } else {
+      const match = /^(\d{1,2})([/-])(\d{1,2})\2(\d{4})$/.exec(text);
+      if (match) isoDate = `${match[4]}-${match[3].padStart(2, '0')}-${match[1].padStart(2, '0')}`;
+    }
+  }
+  if (!isoDate || isoDate < '1900-01-01' || isoDate > '9999-12-31') return null;
+  const date = new Date(`${isoDate}T00:00:00.000Z`);
+  return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === isoDate ? isoDate : null;
+};
+
 const assessmentDecision = { column: 'U', label: 'Assessment Decision', options: ['Yes', 'No'] };
 const interviewDecision = {
   column: 'AJ',
@@ -103,6 +133,7 @@ const getInterviewPanel = (cadets) => {
 
 module.exports = {
   fields, legacyFields, assessmentDecisionFields, firstCadetRow, snapshotSheetName, panelSnapshotColumn, panelSnapshotHeading,
+  queueDate, parseQueueDate,
   assessmentDecision, parseAssessmentDecision, readStoredAssessmentDecision,
   interviewDecision, parseInterviewDecision, readStoredInterviewDecision,
   readInterviewJson, normalizeInterviewerName, readCadetInterviewers, getInterviewPanel,
