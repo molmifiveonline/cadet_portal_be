@@ -180,6 +180,15 @@ const ensurePerformanceIndexes = async () => {
 };
 
 const ensureSubmissionDriveContext = async () => {
+  for (const [name, type] of [['imported_at', 'TIMESTAMP NULL'], ['imported_count', 'INT UNSIGNED NULL']]) {
+    if (!(await columnExists('institute_submissions', name))) {
+      await runSchemaChange(
+        `ALTER TABLE institute_submissions ADD COLUMN ${name} ${type}`,
+        ['ER_DUP_FIELDNAME'],
+      );
+      clearSchemaCache();
+    }
+  }
   const hasDriveId = await columnExists("institute_submissions", "drive_id");
 
   if (!hasDriveId) {

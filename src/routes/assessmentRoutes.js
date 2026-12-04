@@ -23,4 +23,6 @@ router.get(
   assessmentController.downloadEssay,
 );
 
+router.delete('/:cadet_id/essay', requireSuperAdmin, assessmentController.deleteEssay);
+
 module.exports = router;

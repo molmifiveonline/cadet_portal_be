@@ -1,10 +1,32 @@
 const db = require('../config/database');
 const { v4: uuidv4 } = require('uuid');
-const { filterExistingColumns } = require('../services/schemaCompatibilityService');
+const { filterExistingColumns, getTableColumns } = require('../services/schemaCompatibilityService');
+const { getInterviewTotal } = require('../services/interviewScoreService');
 
 const createOrUpdateInterview = async (interviewData) => {
   const {
     cadet_id,
+    interview_date,
+    interview_time: interviewTime,
+    panel_members,
+    interviewers,
+    evaluation_parameters,
+    evaluation_score,
+    remarks,
+    comments,
+    invite_remark,
+    invite_document_link,
+    final_decision,
+    interview_sheet_data,
+    interview_sheet_name,
+    interview_sheet_mime_type,
+    handwritten_sheet_name,
+    handwritten_sheet_mime_type,
+    handwritten_sheet_updated_at,
+  } = interviewData;
+  const interview_time = interviewTime === '' ? null : interviewTime;
+
+  const fields = await filterExistingColumns('interviews', {
     interview_date,
     interview_time,
     panel_members,
@@ -22,90 +44,38 @@ const createOrUpdateInterview = async (interviewData) => {
     handwritten_sheet_name,
     handwritten_sheet_mime_type,
     handwritten_sheet_updated_at,
-    total_score,
-  } = interviewData;
-
-  const [existing] = await db.query(
-    'SELECT id FROM interviews WHERE cadet_id = ?',
-    [cadet_id],
-  );
-
-  let interviewId;
-  if (existing.length > 0) {
-    const updateFields = [];
-    const values = [];
-
-    const fields = await filterExistingColumns('interviews', {
-      interview_date,
-      interview_time,
-      panel_members,
-      interviewers,
-      evaluation_parameters,
-      evaluation_score,
-      remarks,
-      comments,
-      invite_remark,
-      invite_document_link,
-      final_decision,
-      interview_sheet_data,
-      interview_sheet_name,
-      interview_sheet_mime_type,
-      handwritten_sheet_name,
-      handwritten_sheet_mime_type,
-      handwritten_sheet_updated_at,
-      total_score,
-    });
-
-    for (const [key, value] of Object.entries(fields)) {
-      if (value !== undefined) {
-        updateFields.push(`${key} = ?`);
-        values.push(value);
-      }
-    }
-
-    if (updateFields.length > 0) {
-      values.push(cadet_id);
-      await db.query(
-        `UPDATE interviews SET ${updateFields.join(', ')} WHERE cadet_id = ?`,
-        values,
+  });
+  const columns = await getTableColumns('interviews');
+  const connection = await db.getConnection();
+  try {
+    await connection.beginTransaction();
+    const [[existing]] = await connection.query(
+      `SELECT id, evaluation_score, ${columns.has('evaluation_parameters') ? 'evaluation_parameters' : 'NULL AS evaluation_parameters'}
+       FROM interviews WHERE cadet_id = ? FOR UPDATE`,
+      [cadet_id],
+    );
+    if (columns.has('total_score') && (fields.evaluation_parameters !== undefined || fields.evaluation_score !== undefined)) {
+      fields.total_score = getInterviewTotal(
+        fields.evaluation_parameters === undefined ? existing?.evaluation_parameters : fields.evaluation_parameters,
+        fields.evaluation_score === undefined ? existing?.evaluation_score : fields.evaluation_score,
       );
     }
-    interviewId = existing[0].id;
-  } else {
-    const id = uuidv4();
-    const insertData = await filterExistingColumns('interviews', {
-      id,
-      cadet_id,
-      interview_date,
-      interview_time,
-      panel_members,
-      interviewers,
-      evaluation_parameters,
-      evaluation_score,
-      remarks,
-      comments,
-      invite_remark,
-      invite_document_link,
-      final_decision,
-      interview_sheet_data,
-      interview_sheet_name,
-      interview_sheet_mime_type,
-      handwritten_sheet_name,
-      handwritten_sheet_mime_type,
-      handwritten_sheet_updated_at,
-      total_score,
-    });
-    const fields = Object.keys(insertData);
-    const placeholders = fields.map(() => '?');
-    const values = fields.map((field) => insertData[field]);
 
-    await db.query(
-      `INSERT INTO interviews (${fields.join(', ')}) VALUES (${placeholders.join(', ')})`,
-      values,
-    );
-    interviewId = id;
+    const id = existing?.id || uuidv4();
+    if (!existing) {
+      await connection.query('INSERT INTO interviews SET ?', [{ id, cadet_id, ...fields }]);
+    } else if (Object.keys(fields).length > 0) {
+      await connection.query('UPDATE interviews SET ? WHERE cadet_id = ?', [fields, cadet_id]);
+    }
+
+    await connection.commit();
+    return id;
+  } catch (error) {
+    await connection.rollback();
+    throw error;
+  } finally {
+    connection.release();
   }
-  return interviewId;
 };
 
 const createOrUpdateHandwrittenSheet = async (
@@ -167,7 +137,11 @@ const getInterviewByCadetId = async (cadetId) => {
     'SELECT * FROM interviews WHERE cadet_id = ?',
     [cadetId],
   );
-  return rows[0];
+  const interview = rows[0];
+  if (interview) {
+    interview.total_score = getInterviewTotal(interview.evaluation_parameters, interview.evaluation_score) ?? interview.total_score;
+  }
+  return interview;
 };
 
 const createInterviewAttachments = async (

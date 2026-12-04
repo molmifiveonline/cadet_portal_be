@@ -8,6 +8,7 @@ test(
   async (t) => {
     const db = require('../src/config/database');
     const { ensureJoiningWorkflow } = require('../src/services/joiningWorkflowSchema');
+    const { ensureOnboardingDocuments } = require('../src/services/onboardingDocumentSchema');
     const { createJoiningWorkflow, indiaToday } = require('../src/services/joiningWorkflowService');
     const { createJoiningEmailService } = require('../src/services/joiningEmailService');
     const { createJoiningWorkflowQueries } = require('../src/services/joiningWorkflowQueries');
@@ -27,7 +28,7 @@ test(
       'allocation_rank_history',
       'institutes',
     ];
-    const added = ['allocation_workflow_history', 'joining_email_attempts', 'allocation_workflow_migrations'];
+    const added = ['allocation_workflow_history', 'joining_email_attempts', 'allocation_workflow_migrations', 'onboarding_document_master'];
     const pattern = new RegExp(`\\b(${[...base, ...added].join('|')})\\b`, 'g');
     const rewrite = (sql) =>
       sql
@@ -78,7 +79,7 @@ test(
     const fs = require('node:fs');
     const allocations = loadController('allocationController.js'),
       onboarding = loadController('onboardingController.js');
-    const invoke = async (fn, body = {}, params = {}) => {
+    const invoke = async (fn, body = {}, params = {}, query = {}) => {
       const res = {
         code: 200,
         status(code) {
@@ -90,7 +91,7 @@ test(
           return this;
         },
       };
-      await fn({ params: { rankListId: 'rank', ...params }, body, query: {}, user: { id: 'admin' } }, res);
+      await fn({ params: { rankListId: 'rank', ...params }, body, query, user: { id: 'admin' } }, res);
       return res;
     };
     const w = createJoiningWorkflow({
@@ -234,6 +235,7 @@ test(
       );
       await ensureJoiningWorkflow(database, addColumn);
       await ensureJoiningWorkflow(database, addColumn);
+      await ensureOnboardingDocuments(database, addColumn);
 
       await t.test(
         'migration admits existing visible pending/completed cases only and preserves saved checks',
@@ -243,6 +245,10 @@ test(
           assert.equal(legacy.find((r) => r.id === 'legacy-complete').admission_source, 'legacy');
           assert.equal(legacy.find((r) => r.id === 'old-ghost').admission_source, null);
           assert.equal(legacy.find((r) => r.id === 'legacy-pending').passport_verified, 1);
+          const migrated = await invoke(onboarding.listOnboarding);
+          const pending = migrated.body.data.find((r) => r.id === 'legacy-pending');
+          assert.equal(pending.document_checklist.length, 4);
+          assert.equal(pending.document_checklist.find(({ id }) => id === 'passport_verified').verified, true);
           for (const id of ['legacy-primary', 'legacy-secondary']) {
             const o = legacy.find((r) => r.allocation_id === id);
             assert.equal(o.admission_source, 'allocation');
@@ -260,7 +266,9 @@ test(
           assert.equal((await rows('SELECT * FROM joining_email_attempts')).length, 0);
           assert.equal((await rows('SELECT * FROM allocation_communications')).length, 0);
           assert.equal(sent.length, 0);
-          assert.equal((await rows('SELECT * FROM allocation_workflow_migrations')).length, 2);
+          const migrations = await rows('SELECT name FROM allocation_workflow_migrations');
+          assert.equal(migrations.length, 3);
+          assert.ok(migrations.some(({ name }) => name === 'onboarding-documents-v1'));
           await database.query('DELETE FROM allocation_workflow_history');
           await database.query('DELETE FROM joining_plans');
           await database.query('DELETE FROM onboarding');
@@ -523,23 +531,32 @@ test(
           await database.query("UPDATE allocation_rank_lists SET status='Draft' WHERE id='rank'");
           const a = await query.get(admin, 'allocation');
           assert.equal(a.plans.find((p) => p.id === primary.id).updated_email_pending, true);
-          const [o] = await rows('SELECT * FROM onboarding');
+          await ensureOnboardingDocuments(database, addColumn);
+          const [o] = await rows("SELECT * FROM onboarding WHERE allocation_id='allocation'");
+          assert.equal(o.document_checklist, null);
           const list = await invoke(onboarding.listOnboarding);
           assert.equal(list.code, 200, JSON.stringify(list.body));
           assert.equal(list.body.data[0].primary_vessel_name, 'Vessel v3');
+          assert.equal((await invoke(onboarding.updateChecklist, { final_clearance: true }, { id: o.id })).code, 409);
+          const newDocument = await invoke(onboarding.saveDocument, { name: 'Seafarer Visa' });
+          assert.equal(newDocument.code, 201);
+          const visa = newDocument.body.data.id;
+          const selection = await invoke(onboarding.chooseDocuments, { document_ids: ['passport_verified', visa] }, { id: o.id });
+          assert.equal(selection.code, 200);
+          assert.equal(selection.body.data.total_checks, 3);
+          assert.equal((await invoke(onboarding.updateChecklist, { final_clearance: true }, { id: o.id })).code, 400);
           const complete = await invoke(
             onboarding.updateChecklist,
             {
               passport_verified: true,
-              medical_cert_verified: true,
-              bank_details_verified: true,
-              agreement_signed: true,
+              [visa]: true,
               final_clearance: true,
             },
             { id: o.id },
           );
           assert.equal(complete.code, 200, JSON.stringify(complete.body));
           assert.equal(complete.body.data.status, 'Onboarded');
+          assert.equal((await invoke(onboarding.chooseDocuments, { document_ids: [] }, { id: o.id })).code, 409);
           // Reset this isolated fixture to exercise Hold and disabled protections too.
           await database.query("UPDATE onboarding SET status='Pending',final_clearance=0 WHERE id=?", [o.id]);
           await database.query(
@@ -972,6 +989,64 @@ test(
           assert.equal(sent.length, sendsBefore);
         },
       );
+      await t.test('onboarding paginates the full filtered list and keeps summary totals across pages', async () => {
+        const load = async (query = {}) => {
+          const response = await invoke(onboarding.listOnboarding, {}, {}, query);
+          assert.equal(response.code, 200, JSON.stringify(response.body));
+          return response.body;
+        };
+        const { summary: before } = await load();
+        const fixtures = Array.from({ length: 54 }, (_, index) => {
+          const serial = String(index + 1).padStart(2, '0');
+          return { id: `onboarding-page-${serial}`, serial, complete: index === 53 };
+        });
+        await database.query(
+          'INSERT INTO cadets (id,institute_id,name_as_in_indos_cert,cadet_unique_id,status,course) VALUES ?',
+          [fixtures.map(({ id, serial, complete }) => [
+            id, 'fixture-institute', `Onboarding paging ${serial}`, `PAGE-${serial}`,
+            complete ? 'Onboarded' : 'CTV Assigned', 'Deck',
+          ])],
+        );
+        await database.query(
+          'INSERT INTO allocations (id,cadet_id,rank_list_id,is_active) VALUES ?',
+          [fixtures.map(({ id }) => [id, id, 'rank', 1])],
+        );
+        await database.query(
+          'INSERT INTO onboarding (id,cadet_id,allocation_id,status,admission_source,document_checklist,final_clearance) VALUES ?',
+          [fixtures.map(({ id, serial, complete }) => [
+            id, id, id, complete ? 'Onboarded' : 'Pending', 'allocation',
+            JSON.stringify([{ id: 'passport_verified', name: 'Passport',
+              verified: serial === '01' ? 1 : serial === '02' || complete }]),
+            Number(complete),
+          ])],
+        );
+
+        const filters = { search: 'Onboarding paging', status: 'Pending', department: 'Deck' };
+        const first = await load(filters);
+        const second = await load({ ...filters, page: '2' });
+        const last = await load({ ...filters, page: '100' });
+        assert.deepEqual({ ...first.pagination }, { page: 1, limit: 25, total: 53, totalPages: 3 });
+        assert.equal(first.data.length, 25);
+        assert.equal(second.pagination.page, 2);
+        assert.equal(last.pagination.page, 3);
+        assert.equal(last.data.length, 3);
+        assert.equal(new Set([...first.data, ...second.data, ...last.data].map(({ id }) => id)).size, 53);
+        assert.deepEqual(second.summary, first.summary);
+        assert.deepEqual(first.summary, {
+          pending: Number(before.pending) + 53,
+          onboarded: Number(before.onboarded) + 1,
+          inProgress: Number(before.inProgress) + 2,
+        });
+
+        const search = await load({ ...filters, search: 'PAGE-53', page: '2' });
+        assert.equal(search.pagination.page, 1);
+        assert.deepEqual(search.data.map(({ cadet_unique_id }) => cadet_unique_id), ['PAGE-53']);
+        const onboarded = await load({ ...filters, status: 'Onboarded' });
+        assert.deepEqual(onboarded.data.map(({ cadet_unique_id }) => cadet_unique_id), ['PAGE-54']);
+        assert.equal((await load({ ...filters, department: 'Engine' })).pagination.total, 0);
+        assert.equal((await load({ ...filters, search: 'Onboarding paging %' })).pagination.total, 0);
+      });
+
       await t.test('allocation detail retains disable protection for inactive candidate history', async () => {
         await database.query('UPDATE allocations SET is_active=0');
         const detail = await invoke(allocations.getCycle, {}, { id: 'cycle' });

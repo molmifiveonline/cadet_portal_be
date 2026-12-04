@@ -7,9 +7,13 @@ const {
   updateRecruitmentDrive,
   getRecruitmentDriveStats,
   getDriveCadetQueue,
+  downloadAssessmentQueue,
+  importAssessmentQueue,
   getDriveCommunications,
   submitCadetDetails,
   previewSubmitCadets,
+  getDriveInstituteSubmission,
+  downloadDriveInstituteSubmission,
   shortlistCadets,
   sendAssessmentInvites,
   sendInterviewInvites,
@@ -24,6 +28,7 @@ const {
 
 const { authMiddleware } = require('../middleware/authMiddleware');
 const { requirePermission } = require('../middleware/permissionMiddleware');
+const { blockInstitute } = require('../middleware/instituteOwnershipMiddleware');
 const { ROLES } = require('../config/constants');
 
 // All routes are scoped to /api/recruitment-drives by index.js
@@ -47,13 +52,17 @@ router.get('/:id', allowInstituteOrPermission('recruitment_drives', 'view'), get
 router.put('/:id', requirePermission('recruitment_drives', 'edit'), updateRecruitmentDrive);
 router.get('/:id/stats', allowInstituteOrPermission('recruitment_drives', 'view'), getRecruitmentDriveStats);
 router.get('/:id/cadets', allowInstituteOrPermission('recruitment_drives', 'view'), getDriveCadetQueue);
+router.get('/:id/assessment-queue/export', requirePermission('recruitment_drives', 'edit'), downloadAssessmentQueue);
 router.get('/:id/communications', requirePermission('recruitment_drives', 'view'), getDriveCommunications);
+router.get('/:id/institute-submission', blockInstitute(), requirePermission('recruitment_drives', 'view'), getDriveInstituteSubmission);
+router.get('/:id/institute-submission/:submissionId/download', blockInstitute(), requirePermission('recruitment_drives', 'view'), downloadDriveInstituteSubmission);
 
 const upload = require('../middleware/uploadMiddleware');
+router.post('/:id/assessment-queue/import', requirePermission('recruitment_drives', 'edit'), upload.memory.single('file'), importAssessmentQueue);
 
 // Workflow Action Routes
-router.get('/:id/preview-submit-cadets', requirePermission('recruitment_drives', 'view'), previewSubmitCadets);
-router.post('/:id/submit-cadets', requirePermission('recruitment_drives', 'edit'), submitCadetDetails);
+router.get('/:id/preview-submit-cadets', blockInstitute(), requirePermission('recruitment_drives', 'view'), previewSubmitCadets);
+router.post('/:id/submit-cadets', blockInstitute(), requirePermission('recruitment_drives', 'edit'), submitCadetDetails);
 router.post('/:id/shortlist', requirePermission('recruitment_drives', 'edit'), shortlistCadets);
 router.post('/:id/send-assessment-invites', requirePermission('recruitment_drives', 'edit'), upload.single('assessment_document'), sendAssessmentInvites);
 router.post('/:id/send-interview-invites', requirePermission('recruitment_drives', 'edit'), sendInterviewInvites);

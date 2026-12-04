@@ -119,6 +119,8 @@ const buildLink = (url, label = "Open Link") =>
     ? `<a href="${escapeHtml(url)}" target="_blank">${escapeHtml(label)}</a>`
     : "-";
 
+const formatInviteTime = (time) => String(time ?? "").trim();
+
 const buildStageInviteRows = (
   items = [],
   showLocation = true,
@@ -130,7 +132,7 @@ const buildStageInviteRows = (
   items
     .map((item) => {
       let dateHtml = showDate ? `<td>${escapeHtml(formatDateForDisplay(item.date) || item.date || "TBD")}</td>` : "";
-      let timeHtml = showTime ? `<td>${escapeHtml(item.time || "TBD")}</td>` : "";
+      let timeHtml = showTime ? `<td>${escapeHtml(formatInviteTime(item.time))}</td>` : "";
       let locationHtml = showLocation ? `<td>${escapeHtml(item.location || "-")}</td>` : "";
 
       if (item.appointmentDetails && item.appointmentDetails.length > 0) {
@@ -138,7 +140,7 @@ const buildStageInviteRows = (
           dateHtml = `<td>${item.appointmentDetails.map(a => escapeHtml(formatDateForDisplay(a.date) || a.date || "TBD")).join('<hr style="border: 0; border-top: 1px solid #e2e8f0; margin: 4px 0;" />')}</td>`;
         }
         if (showTime) {
-          timeHtml = `<td>${item.appointmentDetails.map(a => escapeHtml(a.time || "TBD")).join('<hr style="border: 0; border-top: 1px solid #e2e8f0; margin: 4px 0;" />')}</td>`;
+          timeHtml = `<td>${item.appointmentDetails.map(a => `<div>${escapeHtml(formatInviteTime(a.time)) || "&nbsp;"}</div>`).join('<hr style="border: 0; border-top: 1px solid #e2e8f0; margin: 4px 0;" />')}</td>`;
         }
         if (showLocation) {
           locationHtml = `<td>${item.appointmentDetails.map(a => `
@@ -431,28 +433,36 @@ const emailTemplates = {
     `,
   }),
 
-  stageInvite: (data) => ({
-    subject: data.subject,
-    html: `
-      <p>Dear ${data.recipientName || "Cadet"},</p>
-      <p>${data.message}</p>
-      <p>
-        ${data.dateLabel || "Date"}: <strong>${formatDateForDisplay(data.date) || data.date || "TBD"}</strong><br/>
-        ${data.timeLabel || "Time"}: <strong>${data.time || "TBD"}</strong><br/>
-        ${data.location ? `${data.locationLabel || "Location"}: <strong>${data.location}</strong><br/>` : ""}
-        ${data.documentLink ? `Document Upload Link: <a href="${data.documentLink}" target="_blank">Open Link</a><br/>` : ""}
-      </p>
-      <p>Remarks:</p>
-      <p>${data.remarks || "No remarks provided."}</p>
-      <p>Regards,<br/>MOLMI Recruitment Team</p>
-    `,
-  }),
+  stageInvite: (data) => {
+    const time = formatInviteTime(data.time);
+    return {
+      subject: data.subject,
+      html: `
+        <p>Dear ${data.recipientName || "Cadet"},</p>
+        <p>${data.message}</p>
+        <p>
+          ${data.dateLabel || "Date"}: <strong>${formatDateForDisplay(data.date) || data.date || "TBD"}</strong><br/>
+          ${time && data.showTime !== false ? `${escapeHtml(data.timeLabel || "Time")}: <strong>${escapeHtml(time)}</strong><br/>` : ""}
+          ${data.location ? `${data.locationLabel || "Location"}: <strong>${data.location}</strong><br/>` : ""}
+          ${data.documentLink ? `Document Upload Link: <a href="${data.documentLink}" target="_blank">Open Link</a><br/>` : ""}
+        </p>
+        <p>Remarks:</p>
+        <p>${data.remarks || "No remarks provided."}</p>
+        <p>Regards,<br/>MOLMI Recruitment Team</p>
+      `,
+    };
+  },
 
   stageInviteBatch: (data) => {
+    const cadets = data.cadets || [];
     const showLocation = data.showLocation !== false;
     const showLink = data.showLink !== false;
     const showDate = data.showDate !== false;
-    const showTime = data.showTime !== false;
+    const showTime = data.showTime !== false && cadets.some((cadet) => (
+      cadet.appointmentDetails?.length
+        ? cadet.appointmentDetails.some((appointment) => formatInviteTime(appointment.time))
+        : formatInviteTime(cadet.time)
+    ));
     const showRemarks = data.showRemarks !== false;
     return {
       subject: data.subject,
@@ -473,7 +483,7 @@ const emailTemplates = {
           </thead>
           <tbody>
             ${buildStageInviteRows(
-              data.cadets || [],
+              cadets,
               showLocation,
               showLink,
               showDate,

@@ -1,16 +1,18 @@
 const ExcelJS = require('exceljs');
 const { INSTITUTE_UPLOAD_TYPES } = require('../config/constants');
+const { normalizePassingOutYear } = require('../utils/cadetDataUtils');
 const {
   getPhoneValidationMessage,
   sanitizePhoneValue,
 } = require('../utils/validationUtils');
 const { getEmailValidationMessage } = require('../utils/validationUtils');
 
-const TEMPLATE_VERSION = '1';
+const LEGACY_TEMPLATE_VERSION = '1';
+const STANDARD_TEMPLATE_VERSION = '2';
 const DATA_SHEET_NAME = 'CV Upload';
 const META_SHEET_NAME = '_metadata';
 
-const OTHER_FIELD_DEFINITIONS = [
+const LEGACY_OTHER_FIELD_DEFINITIONS = [
   { key: 'cadet_unique_id', label: 'Cadet Unique ID', locked: true },
   { key: 'name_as_in_indos_cert', label: 'Name as in INDOS', required: true },
   { key: 'gender', label: 'Gender', required: true },
@@ -53,6 +55,51 @@ const OTHER_FIELD_DEFINITIONS = [
   { key: 'bmi', label: 'BMI' },
   { key: 'any_extra_curricular_achievement', label: 'Any Extra Curricular achievement' },
 ];
+
+const STCW_OPTIONS = ['Done', 'Not Done'];
+const OTHER_PROFILE_FIELDS = [
+  { key: 'place_of_birth', label: 'Place of Birth', maxLength: 255 },
+  { key: 'nationality', label: 'Nationality', maxLength: 100 },
+  { key: 'language_known', label: 'Languages Known' },
+  { key: 'address', label: 'Current Address' },
+  { key: 'permanent_address', label: 'Permanent Address' },
+  { key: 'waist_in_cm', label: 'Waist (cm)', maxLength: 255 },
+  { key: 'eye_color', label: 'Eye Color', maxLength: 50 },
+  { key: 'eye_vision', label: 'Using Lens or Glasses', options: ['Yes', 'No'] },
+  { key: 'eye_vision_left', label: 'Left Eye Vision', maxLength: 50 },
+  { key: 'eye_vision_right', label: 'Right Eye Vision', maxLength: 50 },
+  { key: 'father_occupation', label: "Father's Occupation", maxLength: 255 },
+  { key: 'mother_occupation', label: "Mother's Occupation", maxLength: 255 },
+  { key: 'sibling_occupation', label: "Sibling's Occupation", maxLength: 255 },
+  { key: 'marine_relative', label: 'Any Relative in Marine Field' },
+  { key: 'educational_loan', label: 'Loan' },
+  { key: 'stcw_elementary_first_aid', label: 'Elementary/Medical First Aid/Medicare', options: STCW_OPTIONS },
+  { key: 'stcw_security_training', label: 'Security Training for Sea Farers', options: STCW_OPTIONS },
+  { key: 'stcw_personal_safety', label: 'Personal Safety & Social Responsibility', options: STCW_OPTIONS },
+  { key: 'stcw_petrol_tanker', label: 'Petrol Tanker Familiarization', options: STCW_OPTIONS },
+  { key: 'stcw_fire_prevention', label: 'Fire Prevention and Fire Fighting', options: STCW_OPTIONS },
+  { key: 'stcw_chemical_tanker', label: 'Chemical Tanker Familiarization', options: STCW_OPTIONS },
+  { key: 'stcw_personal_survival', label: 'Personal Survival Techniques', options: STCW_OPTIONS },
+  { key: 'stcw_gas_tanker', label: 'Gas Tanker Familiarization', options: STCW_OPTIONS },
+  { key: 'blood_group', label: 'Blood Group', maxLength: 50 },
+  {
+    key: 'covid_vaccination',
+    label: 'COVID-19 Vaccination',
+    options: [
+      'Both Dose - Covishield',
+      'Both Dose - Covaxin',
+      'Single Dose - Covishield',
+      'Single Dose - Covaxin',
+      'Other',
+    ],
+  },
+  { key: 'covid_dose', label: 'Vaccine Description', maxLength: 100 },
+  { key: 'indos_number', label: 'INDoS Number', maxLength: 255 },
+  { key: 'cdc_number', label: 'CDC Number', maxLength: 255 },
+  { key: 'passport_number', label: 'Passport Number', maxLength: 255 },
+].map((field) => ({ ...field, trackProfileEdits: true }));
+
+const OTHER_FIELD_DEFINITIONS = [...LEGACY_OTHER_FIELD_DEFINITIONS, ...OTHER_PROFILE_FIELDS];
 
 const PANAMA_FIELD_DEFINITIONS = [
   { key: 'cadet_unique_id', label: 'Cadet Unique ID', locked: true },
@@ -98,23 +145,22 @@ const normalizeUploadType = (uploadType) => {
   return INSTITUTE_UPLOAD_TYPES.OTHER;
 };
 
-const getCvTemplateConfig = (uploadType) => {
+const getCvTemplateConfig = (uploadType, templateVersion) => {
   const resolvedUploadType = normalizeUploadType(uploadType);
-  const fields =
-    resolvedUploadType === INSTITUTE_UPLOAD_TYPES.PANAMA
-      ? PANAMA_FIELD_DEFINITIONS
-      : OTHER_FIELD_DEFINITIONS;
+  const isPanama = resolvedUploadType === INSTITUTE_UPLOAD_TYPES.PANAMA;
+  const currentVersion = isPanama ? LEGACY_TEMPLATE_VERSION : STANDARD_TEMPLATE_VERSION;
+  let fields = OTHER_FIELD_DEFINITIONS;
+  if (isPanama) {
+    fields = PANAMA_FIELD_DEFINITIONS;
+  } else if (templateVersion === LEGACY_TEMPLATE_VERSION) {
+    fields = LEGACY_OTHER_FIELD_DEFINITIONS;
+  }
 
   return {
     uploadType: resolvedUploadType,
-    sheetTitle:
-      resolvedUploadType === INSTITUTE_UPLOAD_TYPES.PANAMA
-        ? 'Panama Pending Details'
-        : DATA_SHEET_NAME,
-    filenameSuffix:
-      resolvedUploadType === INSTITUTE_UPLOAD_TYPES.PANAMA
-        ? 'Panama_Pending_Details'
-        : 'CV_Template',
+    currentVersion,
+    sheetTitle: isPanama ? 'Panama Pending Details' : DATA_SHEET_NAME,
+    filenameSuffix: isPanama ? 'Panama_Pending_Details' : 'CV_Template',
     fields,
     requiredFields: fields
       .filter((field) => field.required)
@@ -208,15 +254,33 @@ const generateCadetCvTemplate = async ({ cadet, institute, drive }) => {
     fgColor: { argb: 'FF1F4E78' },
   };
 
+  const originalProfileValues = {};
   config.fields.forEach((field) => {
+    const value = getFieldValue(field, cadet);
     const row = sheet.addRow({
       field: field.label,
-      value: getFieldValue(field, cadet),
+      value,
       required: field.required ? 'Yes' : '',
     });
     row.getCell(1).protection = { locked: true };
-    row.getCell(2).protection = { locked: !!field.locked };
+    const valueCell = row.getCell(2);
+    valueCell.protection = { locked: !!field.locked };
     row.getCell(3).protection = { locked: true };
+    if (field.trackProfileEdits) {
+      // Preserve identifiers and vision values such as 001234 and 6/6 as text.
+      valueCell.numFmt = '@';
+      originalProfileValues[`original:${field.key}`] = normalizeComparable(value);
+      if (field.options) {
+        valueCell.dataValidation = {
+          type: 'list',
+          allowBlank: true,
+          formulae: [`"${field.options.join(',')}"`],
+          showErrorMessage: true,
+          errorStyle: 'stop',
+          error: `Choose one of the listed values for ${field.label}.`,
+        };
+      }
+    }
   });
 
   sheet.views = [{ state: 'frozen', ySplit: 1 }];
@@ -231,7 +295,7 @@ const generateCadetCvTemplate = async ({ cadet, institute, drive }) => {
   });
 
   addMetadata(workbook, {
-    templateVersion: TEMPLATE_VERSION,
+    templateVersion: config.currentVersion,
     uploadType: config.uploadType,
     cadetId: cadet.id,
     cadetUniqueId: cadet.cadet_unique_id,
@@ -239,6 +303,7 @@ const generateCadetCvTemplate = async ({ cadet, institute, drive }) => {
     driveId: drive?.id || cadet.drive_id || '',
     instituteName: institute?.institute_name || cadet.institute_name || '',
     driveName: drive?.drive_name || cadet.drive_name || '',
+    ...originalProfileValues,
   });
 
   await sheet.protect('', {
@@ -258,6 +323,36 @@ const generateCadetCvTemplate = async ({ cadet, institute, drive }) => {
   };
 };
 
+const CV_PREVIEW_SECTIONS = {
+  'Academic Details': /^(?:tenth_|twelfth_|imu_|passing_out_date$|age_when_passing_out$|batch_rank_out_of_72_cadets$|no_of_arrears$)/,
+  'Address Details': /^(?:address|permanent_address)$/,
+  'Physical Attributes': /^(?:height_|weight_|waist_|bmi$|eye_)/,
+  'Family & Additional Info': /^(?:father_|mother_|sibling_|marine_relative$|educational_loan$|any_extra_curricular_achievement$)/,
+  'STCW Courses': /^stcw_/,
+  'Medical Details': /^(?:blood_group$|covid_)/,
+  'Documents': /^(?:indos_number|cdc_number|passport_number|national_id_number)$/,
+  'Assessment': /^(?:ces_test|english_test|remarks)$/,
+};
+
+const previewCadetCvTemplate = async (buffer) => {
+  const workbook = new ExcelJS.Workbook();
+  await workbook.xlsx.load(buffer);
+  const metadata = readMetadata(workbook);
+  const config = getCvTemplateConfig(metadata.uploadType, metadata.templateVersion);
+  const sheet = workbook.getWorksheet(DATA_SHEET_NAME) || workbook.worksheets[0];
+  const sections = {};
+  config.fields.forEach(({ key, label }, index) => {
+    const value = normalizeCellValue(sheet.getCell(index + 2, 2).value);
+    const group = Object.entries(CV_PREVIEW_SECTIONS)
+      .find(([, matches]) => matches.test(key))?.[0] || 'Basic Details';
+    (sections[group] ||= []).push({
+      label,
+      value: value instanceof Date ? formatExcelDateForDb(value) : normalizeComparable(value),
+    });
+  });
+  return Object.entries(sections).map(([title, fields]) => ({ title, fields }));
+};
+
 const parseCadetCvTemplate = async (buffer, { cadet, driveId, institute }) => {
   const workbook = new ExcelJS.Workbook();
   await workbook.xlsx.load(buffer);
@@ -266,9 +361,12 @@ const parseCadetCvTemplate = async (buffer, { cadet, driveId, institute }) => {
   const errors = [];
   const expectedUploadType = normalizeUploadType(institute?.institute_upload_type);
   const templateUploadType = normalizeUploadType(metadata.uploadType);
-  const config = getCvTemplateConfig(templateUploadType);
+  const config = getCvTemplateConfig(templateUploadType, metadata.templateVersion);
 
-  if (metadata.templateVersion !== TEMPLATE_VERSION) {
+  if (
+    metadata.templateVersion !== LEGACY_TEMPLATE_VERSION &&
+    metadata.templateVersion !== config.currentVersion
+  ) {
     errors.push('Invalid or unsupported pending details template version.');
   }
 
@@ -302,7 +400,29 @@ const parseCadetCvTemplate = async (buffer, { cadet, driveId, institute }) => {
   config.fields.forEach((field, index) => {
     const row = sheet.getRow(index + 2);
     const value = normalizeCellValue(row.getCell(2).value);
-    if (field.source === 'assessment') {
+    if (field.trackProfileEdits) {
+      const originalValue = metadata[`original:${field.key}`];
+      if (row.getCell(1).value !== field.label || originalValue === undefined) {
+        errors.push(`Row ${row.number}: Expected the ${field.label} field from the original template.`);
+        return;
+      }
+      if (typeof value !== 'string' && typeof value !== 'number') {
+        errors.push(`Row ${row.number}: Enter a value for ${field.label} as text.`);
+        return;
+      }
+      const text = normalizeComparable(value);
+      if (text === originalValue) return;
+      const storedValue = text && field.options
+        ? field.options.find((option) => option.toLowerCase() === text.toLowerCase())
+        : text;
+      if (storedValue === undefined) {
+        errors.push(`Row ${row.number}: ${field.label} must be one of ${field.options.join(', ')}.`);
+      } else if (field.maxLength && Array.from(storedValue).length > field.maxLength) {
+        errors.push(`Row ${row.number}: ${field.label} must be at most ${field.maxLength} characters.`);
+      } else {
+        data[field.key] = storedValue || null;
+      }
+    } else if (field.source === 'assessment') {
       assessmentData[field.key] = value;
     } else {
       data[field.key] = value;
@@ -329,6 +449,15 @@ const parseCadetCvTemplate = async (buffer, { cadet, driveId, institute }) => {
   if (emailMessage) errors.push(emailMessage);
 
   data.date_of_birth = formatExcelDateForDb(data.date_of_birth);
+  if (Object.hasOwn(data, 'passing_out_date')) {
+    try {
+      data.passing_out_date = normalizePassingOutYear(
+        formatExcelDateForDb(data.passing_out_date),
+      );
+    } catch (error) {
+      errors.push(error.message);
+    }
+  }
 
   delete data.cadet_unique_id;
   if (templateUploadType === INSTITUTE_UPLOAD_TYPES.PANAMA) {
@@ -356,5 +485,6 @@ module.exports = {
   PANAMA_FIELD_DEFINITIONS,
   getCvTemplateConfig,
   generateCadetCvTemplate,
+  previewCadetCvTemplate,
   parseCadetCvTemplate,
 };

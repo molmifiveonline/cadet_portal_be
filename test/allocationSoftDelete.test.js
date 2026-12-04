@@ -48,9 +48,11 @@ function setup(options = {}) {
     '../config/database': db, uuid: { v4: () => 'uuid' }, '../dao/activityLogDao': activity,
     '../services/allocationRules': rules, '../services/allocationService': service,
     '../utils/dateUtils': require('../src/utils/dateUtils'),
+    '../services/onboardingRules': require('../src/services/onboardingRules'),
   });
   const onboarding = load('controllers/onboardingController.js', {
     '../config/database': db, '../dao/activityLogDao': activity, '../services/allocationRules': rules,
+    'node:crypto': require('node:crypto'),
     '../services/onboardingRules': require('../src/services/onboardingRules'),
   });
   return { calls, logs, cycle: () => cycle,
@@ -106,7 +108,7 @@ for (const [name, body] of [
   ['moveRank', { direction: 'up', remarks: 'Review' }],
   ['resetRanks', { remarks: 'Review' }], ['finalizeRankList', {}], ['unlockRankList', { remarks: 'Review' }],
   // Vessel-plan and contact guards now live in joiningWorkflow.test.js.
-  ['updateChecklist', {}],
+  ['updateChecklist', {}], ['chooseDocuments', { document_ids: [] }],
 ]) {
   test(`disabled allocations reject ${name}, including direct API calls`, async () => {
     const harness = setup({ disabled: true });

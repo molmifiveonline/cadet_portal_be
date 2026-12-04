@@ -15,15 +15,33 @@ const getRecipientContext = (user = {}) => {
 const getMyNotifications = async (req, res) => {
   try {
     const { role, userId } = getRecipientContext(req.user);
-    const limit = parseInt(req.query.limit) || 20;
+    const limit = parseInt(req.query.limit, 10) || 20;
+    if (req.query.page !== undefined) {
+      const page = Number(req.query.page);
+      const snapshot = req.query.snapshot === undefined ? null : Number(req.query.snapshot);
+      if (!Number.isSafeInteger(page) || page < 1 ||
+        (snapshot !== null && (!Number.isSafeInteger(snapshot) || snapshot < 0))) {
+        return res.status(400).json({ success: false, message: 'Invalid notification page' });
+      }
+      const { notifications, unreadCount, pagination } = await notificationDao.getNotificationsPage(
+        role, userId, limit, page, snapshot,
+      );
+      return res.json({ success: true, data: notifications, unreadCount, pagination });
+    }
 
-    const notifications = await notificationDao.getUserNotifications(role, userId, limit);
+    const before = req.query.before === undefined ? null : Number(req.query.before);
+    if (before !== null && (!Number.isSafeInteger(before) || before <= 0)) {
+      return res.status(400).json({ success: false, message: 'Invalid notification page cursor' });
+    }
+
+    const { notifications, nextCursor } = await notificationDao.getUserNotifications(role, userId, limit, before);
     const unreadCount = await notificationDao.getUnreadCount(role, userId);
 
     res.json({
       success: true,
       data: notifications,
       unreadCount,
+      nextCursor,
     });
   } catch (error) {
     console.error('Get Notifications Error:', error);

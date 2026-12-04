@@ -2,6 +2,7 @@ const recruitmentDriveDao = require("../dao/recruitmentDriveDao");
 const activityLogDao = require("../dao/activityLogDao");
 const instituteDao = require("../dao/instituteDao");
 const cadetDao = require("../dao/cadetDao");
+const cadetCvSubmissionDao = require("../dao/cadetCvSubmissionDao");
 const assessmentDao = require("../dao/assessmentDao");
 const interviewDao = require("../dao/interviewDao");
 const medicalDao = require("../dao/cadetMedicalResultsDao");
@@ -29,6 +30,11 @@ const {
   emailTemplates,
 } = require("../services/recruitmentCommunicationService");
 const { normalizeEmailRecipients } = require("../utils/emailUtils");
+const {
+  buildAssessmentQueueWorkbook,
+  getAssessmentQueueFilename,
+} = require("../services/assessmentQueueWorkbook");
+const { AssessmentImportError, importAssessmentQueueWorkbook } = require("../services/assessmentQueueImport");
 
 const FRONTEND_URL = process.env.FRONTEND_URL || "";
 const INVITE_CONCURRENCY = 5;
@@ -138,67 +144,78 @@ const sendStageInviteBatches = async ({
 
 // ... (skipping to the function implementation later in the file)
 
+
+const findDriveSubmission = async (drive, submissionId, status = 'all') => {
+  const { data } = await instituteDao.getAllSubmissions(
+    1, 0, status, '', drive.institute_id, drive.year, drive.course_type, drive.id, submissionId, true,
+  );
+  return data[0];
+};
+
+const getDriveInstituteSubmission = async (req, res) => {
+  const drive = await recruitmentDriveDao.getRecruitmentDriveById(req.params.id);
+  if (!drive) return res.status(404).json({ message: 'Recruitment drive not found' });
+  const submission = await findDriveSubmission(drive);
+  if (!submission) return res.json({ data: null });
+
+  let details = {};
+  if (submission.status === SUBMISSION_STATUS.IMPORTED) {
+    details = await instituteDao.getSubmissionImportSummary(submission.id);
+  } else {
+    try {
+      const { cadets, errors } = await parseSubmissionData(submission.id, drive.id, { review: true });
+      details = { row_count: cadets.length, has_errors: !cadets.length || errors.length > 0 };
+    } catch {
+      details = { has_errors: true };
+    }
+  }
+
+  res.set('Cache-Control', 'private, no-store').json({ data: { ...submission, ...details } });
+};
+
+const downloadDriveInstituteSubmission = async (req, res) => {
+  const drive = await recruitmentDriveDao.getRecruitmentDriveById(req.params.id);
+  if (!drive) return res.status(404).json({ message: 'Recruitment drive not found' });
+  const submission = await findDriveSubmission(drive, req.params.submissionId);
+  const file = submission && await instituteDao.getSubmissionFile(submission.id);
+  if (!file?.file_data) return res.status(404).json({ message: 'Submitted Excel not found for this drive' });
+  res.set('Cache-Control', 'private, no-store')
+    .attachment(file.original_name || 'Institute Cadet Details.xlsx')
+    .send(file.file_data);
+};
+
 const previewSubmitCadets = async (req, res) => {
   try {
     const { id } = req.params;
     const drive = await recruitmentDriveDao.getRecruitmentDriveById(id);
-    if (!drive) {
-      return res.status(404).json({ message: "Recruitment drive not found" });
-    }
+    if (!drive) return res.status(404).json({ message: 'Recruitment drive not found' });
 
-    // Find the latest pending/uploaded submission for this drive
-    const { data: submissions } = await instituteDao.getAllSubmissions(
-      1,
-      0,
-      SUBMISSION_STATUS.UPLOADED,
-      "",
-      drive.institute_id,
-      drive.year,
-      drive.course_type,
-      drive.id,
+    const submissionId = typeof req.query.submission_id === 'string' ? req.query.submission_id : '';
+    const submission = await findDriveSubmission(
+      drive, submissionId, submissionId ? 'all' : SUBMISSION_STATUS.UPLOADED,
     );
+    if (!submission) return res.status(404).json({ message: 'Submitted Excel not found for this drive' });
 
-    if (!submissions || submissions.length === 0) {
-      return res.status(400).json({
-        message:
-          "No pending submissions found for this institute and drive details.",
-      });
-    }
-
-    const latestSubmission = submissions[0];
-
-    // Parse but don't import
-    const { cadets } = await parseSubmissionData(latestSubmission.id, id);
-    const previewCadets = cadets.map((cadetImport) => ({
-      ...(cadetImport.cadetData || cadetImport),
-      ...(cadetImport.assessmentData
-        ? { assessmentData: cadetImport.assessmentData }
-        : {}),
+    const { cadets, errors } = await parseSubmissionData(submission.id, id, { review: true });
+    const previewCadets = cadets.map(({ cadetData, assessmentData, sheetName, rowNumber }) => ({
+      ...cadetData,
+      assessmentData,
+      sheetName,
+      rowNumber,
     }));
-
-    res.json({
+    res.set('Cache-Control', 'private, no-store').json({
       success: true,
       data: previewCadets,
       cadets: previewCadets,
       total: previewCadets.length,
-      submission_id: latestSubmission.id,
-      submission: {
-        id: latestSubmission.id,
-        institute_id: latestSubmission.institute_id,
-        institute_name: latestSubmission.institute_name,
-        original_name: latestSubmission.original_name,
-        batch_year: latestSubmission.batch_year,
-        course_type: latestSubmission.course_type,
-        remarks: latestSubmission.remarks,
-        created_at: latestSubmission.created_at,
-      },
+      errors,
+      submission_id: submission.id,
+      submission,
     });
   } catch (error) {
-    console.error("Preview Submit Cadets Error:", error);
-    res.status(500).json({
-      message: "Error parsing cadet data for preview",
-      error: error.message,
-    });
+    if (error.statusCode === 400) return res.status(400).json({ message: error.message });
+    console.error('Preview Submit Cadets Error:', error);
+    res.status(500).json({ message: 'Could not preview the submitted Excel.' });
   }
 };
 
@@ -488,6 +505,42 @@ const getRecruitmentDriveStats = async (req, res) => {
   }
 };
 
+const downloadAssessmentQueue = async (req, res) => {
+  try {
+    const { id } = req.params;
+    const drive = await recruitmentDriveDao.getRecruitmentDriveById(id);
+    if (!drive) {
+      return res.status(404).json({ message: "Recruitment drive not found" });
+    }
+
+    const queue = req.query.queue === "interview" ? "interview" : "assessment";
+    const cadets = await cadetDao.getDriveAssessmentExportCadets(id, { queue });
+    const workbook = await buildAssessmentQueueWorkbook(drive, cadets, queue);
+    res.set("Cache-Control", "private, no-store");
+    res.set("Access-Control-Expose-Headers", "Content-Disposition");
+    res.attachment(getAssessmentQueueFilename(drive, queue)).send(workbook);
+  } catch (error) {
+    console.error("Recruitment drive Excel export failed:", error);
+    res.status(500).json({ message: "Failed to download Excel" });
+  }
+};
+
+const importAssessmentQueue = async (req, res) => {
+  if (!req.file?.buffer || !/\.xlsx$/i.test(req.file.originalname)) {
+    return res.status(400).json({ message: "Select the filled recruitment drive .xlsx workbook." });
+  }
+  try {
+    const data = await importAssessmentQueueWorkbook(req.params.id, req.file.buffer);
+    return res.json({ success: true, data });
+  } catch (error) {
+    if (error instanceof AssessmentImportError) {
+      return res.status(error.status).json({ message: error.message, errors: error.errors });
+    }
+    console.error("Recruitment drive Excel import failed:", error.code || error.name);
+    return res.status(500).json({ message: "No updates were saved. Try uploading the workbook again." });
+  }
+};
+
 const getDriveCadetQueue = async (req, res) => {
   try {
     const { id } = req.params;
@@ -540,9 +593,15 @@ const getDriveCadetQueue = async (req, res) => {
       }),
     ]);
 
+    const cadetsWithCv = !isInstitute && queue === "all"
+      ? await cadetCvSubmissionDao.getCadetIdsWithCv(data.map(({ id: cadetId }) => cadetId))
+      : null;
     res.json({
       success: true,
-      data,
+      data: cadetsWithCv ? data.map((cadet) => ({
+        ...cadet,
+        has_submitted_cv: cadetsWithCv.has(cadet.id),
+      })) : data,
       total,
       page,
       limit,
@@ -578,63 +637,36 @@ const getDriveCommunications = async (req, res) => {
   }
 };
 
+
 const submitCadetDetails = async (req, res) => {
   try {
     const { id } = req.params;
     const drive = await recruitmentDriveDao.getRecruitmentDriveById(id);
-    if (!drive) {
-      return res.status(404).json({ message: "Recruitment drive not found" });
+    if (!drive) return res.status(404).json({ message: 'Recruitment drive not found' });
+
+    const submissionId = req.body?.submission_id;
+    if (submissionId !== undefined && (typeof submissionId !== 'string' || !submissionId.trim())) {
+      return res.status(400).json({ message: 'Select the submitted Excel to import.' });
     }
-
-    // Find the latest pending/uploaded submission for this drive
-    const { data: submissions } = await instituteDao.getAllSubmissions(
-      1,
-      0,
-      SUBMISSION_STATUS.UPLOADED,
-      "",
-      drive.institute_id,
-      drive.year,
-      drive.course_type,
-      drive.id,
-    );
-
-    if (!submissions || submissions.length === 0) {
-      return res.status(400).json({
-        message:
-          "No pending submissions found for this institute and drive details. Please ask institute to upload first.",
-      });
+    const submission = await findDriveSubmission(drive, submissionId, SUBMISSION_STATUS.UPLOADED);
+    if (!submission) {
+      return res.status(409).json({ message: 'This Excel is no longer pending import. Refresh the drive to check its status.' });
     }
-
-    const latestSubmission = submissions[0];
-
-    // Import cadets
     const stats = await processImport(
-      latestSubmission.id,
-      req.user?.id,
-      req.ip || req.connection.remoteAddress,
-      id, // drive_id
+      submission.id, req.user?.id, req.ip || req.connection.remoteAddress, id, { review: true },
     );
-
-    // Update drive status
-    await recruitmentDriveDao.updateRecruitmentDrive(id, {
-      status: DRIVE_STATUS.SUBMITTED,
-    });
-
     res.json({
       success: true,
-      message: "Cadets submitted successfully to the drive",
-      stats: {
-        ...stats,
-        total: stats.success + stats.failed,
-      },
-      submission_id: latestSubmission.id,
+      message: 'Cadets imported into the recruitment drive',
+      stats: { ...stats, total: stats.success + stats.failed },
+      submission_id: submission.id,
     });
   } catch (error) {
-    console.error("Submit Cadet Details Error:", error);
-    res.status(500).json({
-      message: "Error submitting cadets",
-      error: error.message,
-    });
+    if (error.statusCode) {
+      return res.status(error.statusCode).json({ message: error.message, errors: error.errors });
+    }
+    console.error('Submit Cadet Details Error:', error);
+    res.status(500).json({ message: 'Could not import cadets into this drive.' });
   }
 };
 
@@ -720,7 +752,7 @@ const sendAssessmentInvites = async (req, res) => {
 
     await runWithConcurrency(cadets, INVITE_CONCURRENCY, async (cadetInvite) => {
       const cadet = cadetMap.get(String(cadetInvite.cadet_id));
-      if (!cadet || cadet.drive_id !== id) return;
+      if (!cadet || cadet.drive_id !== id || !cadet.assessment_invite_eligible) return;
 
       const recipient = await getInstituteRecipientForCadet(cadet, instituteCache);
       if (!recipient) return;
@@ -1113,9 +1145,13 @@ module.exports = {
   updateRecruitmentDrive,
   getRecruitmentDriveStats,
   getDriveCadetQueue,
+  downloadAssessmentQueue,
+  importAssessmentQueue,
   getDriveCommunications,
   submitCadetDetails,
   previewSubmitCadets,
+  getDriveInstituteSubmission,
+  downloadDriveInstituteSubmission,
   shortlistCadets,
   sendAssessmentInvites,
   sendInterviewInvites,

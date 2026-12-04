@@ -299,6 +299,8 @@ const getAllSubmissions = async (
   batchYear = '',
   courseType = '',
   driveId = '',
+  submissionId = '',
+  requireUnambiguousDrive = false,
 ) => {
   // Exclude file_data from this query for performance
   const hasBatchYear = await hasColumn('institute_submissions', 'batch_year');
@@ -321,13 +323,17 @@ const getAllSubmissions = async (
            ${hasBatchYear ? 'isub.batch_year' : 'NULL AS batch_year'},
            ${hasCourseType ? 'isub.course_type' : 'NULL AS course_type'},
            ${hasDriveId ? 'isub.drive_id' : 'NULL AS drive_id'},
-           ${selectExtras}, i.institute_name 
+           ${selectExtras}, i.institute_name
     FROM institute_submissions isub
     LEFT JOIN institutes i ON isub.institute_id = i.id
   `;
   let queryParams = [];
   let whereClauses = [];
 
+  if (submissionId) {
+    whereClauses.push('isub.id = ?');
+    queryParams.push(submissionId);
+  }
   if (status !== 'all') {
     whereClauses.push('isub.status = ?');
     queryParams.push(status);
@@ -349,6 +355,16 @@ const getAllSubmissions = async (
   }
 
   if (driveId && hasDriveId) {
+    const uniqueLegacyMatch = requireUnambiguousDrive && hasBatchYear && hasCourseType
+      ? `AND NOT EXISTS (
+          SELECT 1 FROM recruitment_drives other_drive
+          WHERE other_drive.id <> ?
+            AND other_drive.institute_id = isub.institute_id
+            AND other_drive.year = isub.batch_year
+            AND other_drive.course_type = isub.course_type
+            AND other_drive.created_at <= isub.created_at
+        )`
+      : '';
     whereClauses.push(`(
       isub.drive_id = ?
       OR (
@@ -358,9 +374,11 @@ const getAllSubmissions = async (
           FROM recruitment_drives rd
           WHERE rd.id = ?
         )
+        ${uniqueLegacyMatch}
       )
     )`);
     queryParams.push(driveId, driveId);
+    if (uniqueLegacyMatch) queryParams.push(driveId);
   }
 
   if (search) {
@@ -373,7 +391,11 @@ const getAllSubmissions = async (
     query += ' WHERE ' + whereClauses.join(' AND ');
   }
 
-  query += ' ORDER BY isub.created_at DESC LIMIT ? OFFSET ?';
+  if (driveId && hasDriveId) {
+    query += ' ORDER BY (isub.drive_id IS NOT NULL) DESC, isub.created_at DESC, isub.id DESC LIMIT ? OFFSET ?';
+  } else {
+    query += ' ORDER BY isub.created_at DESC LIMIT ? OFFSET ?';
+  }
   queryParams.push(limit, offset);
 
   const [rows] = await db.query(query, queryParams);
@@ -512,10 +534,31 @@ const getSubmissionFile = async (id) => {
   return rows[0];
 };
 
-const updateSubmissionStatus = async (id, status) => {
-  const [result] = await db.query(
-    'UPDATE institute_submissions SET status = ? WHERE id = ?',
-    [status, id],
+const getSubmissionImportSummary = async (id) => {
+  if (await hasColumn('institute_submissions', 'imported_at') &&
+      await hasColumn('institute_submissions', 'imported_count')) {
+    const [[summary]] = await db.query(
+      'SELECT imported_count, imported_at FROM institute_submissions WHERE id = ?',
+      [id],
+    );
+    if (summary?.imported_at) return summary;
+  }
+  const [[summary]] = await db.query(
+    'SELECT COUNT(*) AS imported_count, MIN(created_at) AS imported_at FROM cadets WHERE submission_id = ?',
+    [id],
+  );
+  return summary;
+};
+
+const updateSubmissionStatus = async (id, status, connection = db, importedCount) => {
+  const recordImport = importedCount !== undefined &&
+    await hasColumn('institute_submissions', 'imported_at') &&
+    await hasColumn('institute_submissions', 'imported_count');
+  const [result] = await connection.query(
+    recordImport
+      ? 'UPDATE institute_submissions SET status = ?, imported_count = ?, imported_at = CURRENT_TIMESTAMP WHERE id = ?'
+      : 'UPDATE institute_submissions SET status = ? WHERE id = ?',
+    recordImport ? [status, importedCount, id] : [status, id],
   );
   return result.affectedRows > 0;
 };
@@ -621,6 +664,7 @@ module.exports = {
   getActiveSubmissionForContext,
   getSubmissionById,
   getSubmissionFile,
+  getSubmissionImportSummary,
   updateSubmissionStatus,
   markSubmissionNotified,
   updateInstituteCredentials,

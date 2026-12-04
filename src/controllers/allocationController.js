@@ -3,6 +3,7 @@ const { v4: uuidv4 } = require('uuid');
 const activityLogDao = require('../dao/activityLogDao');
 const { normalizeDepartment, createDirectionalRankMovePlan, ensureAllocationEnabled } = require('../services/allocationRules');
 const { unixTimestampToIso } = require('../utils/dateUtils');
+const { describeChecklist } = require('../services/onboardingRules');
 const {
   httpError,
   parseJson,
@@ -99,9 +100,9 @@ const hydrateCycle = async (cycleId) => {
   );
   for (const list of lists) {
     list.formula_snapshot = parseJson(list.formula_snapshot, {});
-    const [rankHistory] = await db.query(
+    const [rankHistoryRows] = await db.query(
       `SELECT h.id,h.allocation_id,h.action,h.from_rank,h.to_rank,h.remarks,
-              h.changed_by,h.created_at,
+              h.changed_by,UNIX_TIMESTAMP(h.created_at) AS created_at_epoch,
               NULLIF(TRIM(CONCAT_WS(' ',u.first_name,u.last_name)),'') AS changed_by_name,
               u.email AS changed_by_email
        FROM allocation_rank_history h
@@ -110,6 +111,10 @@ const hydrateCycle = async (cycleId) => {
        ORDER BY h.created_at DESC,h.id DESC`,
       [list.id],
     );
+    const rankHistory = rankHistoryRows.map(({ created_at_epoch, ...event }) => ({
+      ...event,
+      created_at: unixTimestampToIso(created_at_epoch),
+    }));
     list.admin_remarks_history = rankHistory.filter((event) => ['Finalize', 'Unlock', 'Reset'].includes(event.action));
     const [allocations] = await db.query(
       `SELECT a.*, c.cadet_unique_id, c.name_as_in_indos_cert, c.email_id, c.course, c.batch_year,
@@ -127,9 +132,8 @@ const hydrateCycle = async (cycleId) => {
               sjp.id AS secondary_joining_plan_id, sjp.status AS secondary_joining_plan_status,
               sjp.requires_refresh AS secondary_joining_plan_requires_refresh,
               o.id AS onboarding_id, o.status AS onboarding_status,o.admission_source AS onboarding_admission_source,
-              (COALESCE(o.passport_verified,0) + COALESCE(o.medical_cert_verified,0)
-                + COALESCE(o.bank_details_verified,0) + COALESCE(o.agreement_signed,0)
-                + COALESCE(o.final_clearance,0)) AS onboarding_completed_checks,
+              o.document_checklist AS onboarding_document_checklist,
+              o.final_clearance AS onboarding_final_clearance,
               EXISTS(
                 SELECT 1 FROM joining_plans ijp
                 JOIN allocation_communications ic ON ic.joining_plan_id=ijp.id
@@ -161,6 +165,11 @@ const hydrateCycle = async (cycleId) => {
         return map;
       }, {});
       allocations.forEach((allocation) => {
+        const checklist = describeChecklist(allocation.onboarding_document_checklist, allocation.onboarding_final_clearance);
+        allocation.onboarding_completed_checks = checklist.completed_checks;
+        allocation.onboarding_total_checks = checklist.total_checks;
+        delete allocation.onboarding_document_checklist;
+        delete allocation.onboarding_final_clearance;
         allocation.scores = grouped[allocation.id] || [];
         allocation.rank_history = groupedRankHistory[allocation.id] || [];
         allocation.joining_plan_id = allocation.primary_joining_plan_id || allocation.secondary_joining_plan_id || null;

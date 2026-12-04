@@ -160,6 +160,30 @@ const buildWorkflowUpdate = ({
   ...extraFields,
 });
 
+const buildInterviewOutcomeUpdate = (decision) => {
+  const normalized = String(decision || '').toLowerCase();
+  if (normalized === 'selected') {
+    return buildWorkflowUpdate({
+      phase: WORKFLOW_PHASES.MEDICAL,
+      result: 'queued',
+      status: DISPLAY_STATUS.SELECTED,
+    });
+  }
+  if (normalized === 'rejected') {
+    return buildWorkflowUpdate({
+      phase: WORKFLOW_PHASES.REJECTED,
+      result: 'failed',
+      rejectionStage: WORKFLOW_PHASES.INTERVIEW,
+      status: DISPLAY_STATUS.REJECTED,
+    });
+  }
+  return buildWorkflowUpdate({
+    phase: WORKFLOW_PHASES.INTERVIEW,
+    result: normalized || 'waitlisted',
+    status: DISPLAY_STATUS.INTERVIEWED,
+  });
+};
+
 const hydrateCadetWorkflow = (cadet = {}) => {
   const display_status = deriveDisplayStatus(cadet);
   const cv_needed = !Number(cadet.has_cv || 0);
@@ -186,5 +210,6 @@ module.exports = {
   deriveDisplayStatus,
   isEligibleForAssessment,
   buildWorkflowUpdate,
+  buildInterviewOutcomeUpdate,
   hydrateCadetWorkflow,
 };

@@ -1,4 +1,11 @@
+const fs = require('node:fs');
+const path = require('node:path');
+const { v4: uuidv4 } = require('uuid');
 const cadetDao = require('../dao/cadetDao');
+const cadetCvSubmissionDao = require('../dao/cadetCvSubmissionDao');
+const db = require('../config/database');
+const { withTransaction } = require('../utils/withTransaction');
+const { warmCache } = require('../services/schemaCompatibilityService');
 const instituteDao = require('../dao/instituteDao');
 const assessmentDao = require('../dao/assessmentDao');
 const activityLogDao = require('../dao/activityLogDao');
@@ -8,6 +15,7 @@ const {
   DEFAULT_PAGE_SIZE,
   ROLES,
   EXCEL_HEADER_KEYWORDS,
+  MAX_FILE_SIZE,
   SUBMISSION_STATUS,
 } = require('../config/constants');
 const { DISPLAY_STATUS, WORKFLOW_PHASES } = require('../services/recruitmentWorkflowService');
@@ -20,7 +28,7 @@ const {
   validateExcelPhoneFields,
   validateExcelGenderFields,
 } = require('../services/excelImportService');
-const { parseCadetCvTemplate } = require('../services/cvTemplateService');
+const { parseCadetCvTemplate, previewCadetCvTemplate } = require('../services/cvTemplateService');
 const {
   getEmailValidationMessage,
   getPhoneValidationMessage,
@@ -653,10 +661,17 @@ const updateCadet = async (req, res) => {
   }
 };
 
+const cvPhotoTypes = [
+  { mimeType: 'image/jpeg', extension: '.jpg', signature: Buffer.from([0xff, 0xd8, 0xff]) },
+  { mimeType: 'image/png', extension: '.png', signature: Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]) },
+];
+
 const uploadCadetCvTemplate = async (req, res) => {
+  let stagedPhotoPath;
   try {
     const { id } = req.params;
-    const file = req.file;
+    const file = req.files?.file?.[0];
+    const photo = req.files?.photo?.[0];
 
     if (!file) {
       return res.status(400).json({ message: 'Excel file is required' });
@@ -686,12 +701,26 @@ const uploadCadetCvTemplate = async (req, res) => {
       }
     }
 
-    const fs = require('fs');
+    if (photo && photo.buffer.length > MAX_FILE_SIZE.IMAGE) {
+      return res.status(400).json({ message: 'Cadet photos must be 5 MB or smaller.' });
+    }
+    const photoType = photo && cvPhotoTypes.find(({ signature }) =>
+      photo.buffer.subarray(0, signature.length).equals(signature),
+    );
+    if (photo && !photoType) {
+      return res.status(400).json({ message: 'Choose a valid JPG or PNG cadet photo.' });
+    }
+
     const institute = await instituteDao.getInstituteById(existingCadet.institute_id);
-    const fileBuffer = file.buffer || fs.readFileSync(file.path);
+    const fileBuffer = file.buffer;
+    const requestedDriveId = req.body.drive_id || req.body.driveId;
+    const driveId = existingCadet.drive_id || requestedDriveId;
+    if (existingCadet.drive_id && requestedDriveId && requestedDriveId !== existingCadet.drive_id) {
+      return res.status(400).json({ message: 'The selected cadet belongs to a different recruitment drive.' });
+    }
     const { errors, data, assessmentData, requiredFields } = await parseCadetCvTemplate(fileBuffer, {
       cadet: existingCadet,
-      driveId: req.body.drive_id || req.body.driveId || existingCadet.drive_id,
+      driveId,
       institute,
     });
 
@@ -709,22 +738,43 @@ const uploadCadetCvTemplate = async (req, res) => {
       (field) => updatedCadet[field] !== null && updatedCadet[field] !== '',
     );
 
-    await cadetDao.updateCadet(id, {
-      ...data,
-      institute_detail_filled: allFilled ? 1 : 0,
-    });
-
-    if (
-      assessmentData &&
-      (assessmentData.ces_test ||
-        assessmentData.english_test ||
-        assessmentData.remarks)
-    ) {
-      await assessmentDao.createOrUpdateAssessment({
-        cadet_id: id,
-        ...assessmentData,
+    const profilePhoto = {};
+    if (photo) {
+      const filename = `${uuidv4()}${photoType.extension}`;
+      stagedPhotoPath = path.join(__dirname, '../../uploads', filename);
+      await fs.promises.writeFile(stagedPhotoPath, photo.buffer, { flag: 'wx' });
+      Object.assign(profilePhoto, {
+        photo_path: `/uploads/${filename}`,
+        photo_data: null,
+        photo_mime_type: photoType.mimeType,
+        photo_name: photo.originalname,
       });
     }
+
+    await Promise.all([cadetCvSubmissionDao.ensureSupport(), warmCache()]);
+    const cvSubmissionId = await withTransaction(db, async (connection) => {
+      await cadetDao.updateCadet(id, {
+        ...data,
+        ...profilePhoto,
+        institute_detail_filled: allFilled ? 1 : 0,
+      }, connection);
+
+      if (assessmentData?.ces_test || assessmentData?.english_test || assessmentData?.remarks) {
+        await assessmentDao.createOrUpdateAssessment({
+          cadet_id: id,
+          ...assessmentData,
+        }, connection);
+      }
+
+      return cadetCvSubmissionDao.create({
+        cadetId: id,
+        driveId,
+        uploadedBy: req.user?.id,
+        filename: file.originalname || 'Submitted CV.xlsx',
+        buffer: fileBuffer,
+      }, connection);
+    });
+    stagedPhotoPath = null;
 
     if (req.user && req.user.id) {
       await activityLogDao.createLog(
@@ -737,10 +787,16 @@ const uploadCadetCvTemplate = async (req, res) => {
 
     res.json({
       success: true,
-      message: 'Cadet pending details updated successfully',
+      message: photo ? 'CV and profile photo saved.' : 'Cadet pending details updated successfully',
       institute_detail_filled: allFilled ? 1 : 0,
+      cv_submission_id: cvSubmissionId,
     });
   } catch (error) {
+    if (stagedPhotoPath && error.code !== 'EEXIST') {
+      await fs.promises.rm(stagedPhotoPath, { force: true }).catch((cleanupError) => {
+        console.error('Failed to clean up unsubmitted cadet photo:', cleanupError);
+      });
+    }
     console.error('Upload Cadet CV Template Error:', error);
     res.status(500).json({
       success: false,
@@ -748,6 +804,28 @@ const uploadCadetCvTemplate = async (req, res) => {
       error: error.message,
     });
   }
+};
+
+const listCadetCvSubmissions = async (req, res) => {
+  const submissions = await cadetCvSubmissionDao.listByCadet(req.params.id);
+  res.set('Cache-Control', 'private, no-store').json({ data: submissions });
+};
+
+const previewCadetCvSubmission = async (req, res) => {
+  const submission = await cadetCvSubmissionDao.findFile(req.params.id, req.params.submissionId);
+  if (!submission) return res.status(404).json({ message: 'Submitted CV not found' });
+  const { file_data, ...details } = submission;
+  const sections = await previewCadetCvTemplate(file_data);
+  res.set('Cache-Control', 'private, no-store').json({ data: { ...details, sections } });
+};
+
+const downloadCadetCvSubmission = async (req, res) => {
+  const submission = await cadetCvSubmissionDao.findFile(req.params.id, req.params.submissionId);
+  if (!submission) return res.status(404).json({ message: 'Submitted CV not found' });
+  res.set('Cache-Control', 'private, no-store')
+    .attachment(submission.original_name)
+    .type('application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+    .send(submission.file_data);
 };
 
 const getCadetPhoto = async (req, res) => {
@@ -811,6 +889,9 @@ module.exports = {
   createCadet,
   updateCadet,
   uploadCadetCvTemplate,
+  listCadetCvSubmissions,
+  previewCadetCvSubmission,
+  downloadCadetCvSubmission,
   getCadetPhoto,
   deleteCadet,
 };
