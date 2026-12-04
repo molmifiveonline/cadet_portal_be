@@ -74,10 +74,10 @@ const saveMedicalResult = async (req, res) => {
       parsedReportResults = report_results ? JSON.parse(report_results) : [];
     } catch(e) {}
 
-    const normalizedDecision = String(final_decision || '').toLowerCase();
+    const normalizedDecision = String(final_decision || '').trim().toLowerCase();
     const resolvedDecision = ['pass', 'fit'].includes(normalizedDecision)
       ? 'pass'
-      : normalizedDecision === 'retest'
+      : ['retest', 'temporary unfit', 'temporary_unfit'].includes(normalizedDecision)
       ? 'retest'
       : 'fail';
 
@@ -304,7 +304,7 @@ const bulkConfirmCandidates = async (req, res) => {
       return res.status(400).json({
         success: false,
         message:
-          'Only Pass or Retest cadets with all medical reports passed can be confirmed',
+          'Only cadets marked Fit or Temporary unfit with all medical reports passed can be confirmed',
       });
     }
 

@@ -1,13 +1,13 @@
 const db = require('../config/database');
 const { v4: uuidv4 } = require('uuid');
 const { filterExistingColumns } = require('../services/schemaCompatibilityService');
-const { getEffectiveCesScore } = require('../services/assessmentScoreService');
+const { getAssessmentScore } = require('../services/assessmentScoreService');
 
-const createOrUpdateAssessment = async (assessmentData) => {
+const createOrUpdateAssessment = async (assessmentData, connection = db) => {
   const {
     cadet_id,
     assessment_date,
-    assessment_time,
+    assessment_time: assessmentTime,
     ces_test,
     ces_test_2,
     english_test,
@@ -21,17 +21,12 @@ const createOrUpdateAssessment = async (assessmentData) => {
     status,
     mark_for_interview,
   } = assessmentData;
+  const assessment_time = assessmentTime === '' ? null : assessmentTime;
 
-  // Attempt 2 replaces Attempt 1 for scoring when it has been entered.
-  const ces_score = getEffectiveCesScore(ces_test, ces_test_2);
-
-  const eng = parseFloat(english_test) || 0;
-  const essay = parseFloat(essay_writing_mark) || 0;
-  
-  const calculated_score = ces_score + eng + essay;
+  const calculated_score = getAssessmentScore(assessmentData) ?? 0;
 
   // Verify that the cadet exists
-  const [cadetExists] = await db.query('SELECT id FROM cadets WHERE id = ?', [
+  const [cadetExists] = await connection.query('SELECT id FROM cadets WHERE id = ?', [
     cadet_id,
   ]);
   if (cadetExists.length === 0) {
@@ -43,7 +38,7 @@ const createOrUpdateAssessment = async (assessmentData) => {
   const id = uuidv4();
 
   // Check if assessment already exists for this cadet
-  const [existing] = await db.query(
+  const [existing] = await connection.query(
     'SELECT id FROM assessments WHERE cadet_id = ?',
     [cadet_id],
   );
@@ -79,7 +74,7 @@ const createOrUpdateAssessment = async (assessmentData) => {
 
     if (updateFields.length > 0) {
       values.push(cadet_id);
-      await db.query(
+      await connection.query(
         `UPDATE assessments SET ${updateFields.join(', ')} WHERE cadet_id = ?`,
         values,
       );
@@ -109,7 +104,7 @@ const createOrUpdateAssessment = async (assessmentData) => {
     const placeholders = fields.map(() => '?');
     const values = fields.map((field) => insertData[field]);
 
-    await db.query(
+    await connection.query(
       `INSERT INTO assessments (${fields.join(', ')}) VALUES (${placeholders.join(', ')})`,
       values,
     );
@@ -132,6 +127,7 @@ const getAssessmentByCadetId = async (cadetId) => {
   const assessment = rows[0];
 
   if (assessment) {
+    assessment.calculated_score = getAssessmentScore(assessment) ?? assessment.calculated_score;
     // Add a flag to indicate if an essay is present
     assessment.has_essay = !!(assessment.essay_data || assessment.essay_name);
 
@@ -151,6 +147,36 @@ const getAssessmentEssay = async (cadetId) => {
   return rows[0];
 };
 
+const deleteAssessmentEssay = async (cadetId, expectedName) => {
+  const connection = await db.getConnection();
+  try {
+    await connection.beginTransaction();
+    const [[essay]] = await connection.query(
+      `SELECT id, essay_name, essay_data IS NULL AS stored_on_disk
+       FROM assessments WHERE cadet_id = ? FOR UPDATE`,
+      [cadetId],
+    );
+    const hasEssay = essay && (essay.essay_name || !essay.stored_on_disk);
+    const changed = hasEssay && (essay.essay_name || '') !== expectedName;
+    if (hasEssay && !changed) {
+      await connection.query(
+        `UPDATE assessments
+         SET essay_name = NULL, essay_mime_type = NULL, essay_data = NULL
+         WHERE id = ?`,
+        [essay.id],
+      );
+    }
+    await connection.commit();
+    if (changed) return { changed: true };
+    return hasEssay ? essay : null;
+  } catch (error) {
+    await connection.rollback();
+    throw error;
+  } finally {
+    connection.release();
+  }
+};
+
 const deleteAssessment = async (cadetId) => {
   await db.query('DELETE FROM assessments WHERE cadet_id = ?', [cadetId]);
 };
@@ -159,5 +185,6 @@ module.exports = {
   createOrUpdateAssessment,
   getAssessmentByCadetId,
   getAssessmentEssay,
+  deleteAssessmentEssay,
   deleteAssessment,
 };

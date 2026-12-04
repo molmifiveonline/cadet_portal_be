@@ -271,8 +271,12 @@ test('allocation and master actions appear in Activity Logs', {
 
     await t.test('Onboarding changes, unlocking and deletion retain department context', async () => {
       const [record] = await rows('SELECT id FROM onboarding WHERE allocation_id=?', [candidates.Deck[0].allocation_id]);
+      const { LEGACY_DOCUMENTS } = require('../src/services/onboardingRules');
+      await query('UPDATE onboarding SET document_checklist=? WHERE id=?', [
+        JSON.stringify(LEGACY_DOCUMENTS.map((document) => ({ ...document, verified: false }))), record.id,
+      ]);
       await invoke(onboarding.updateChecklist, { params: { id: record.id }, body: { passport_verified: true },
-        action: 'UPDATE_CADET_ONBOARDING', details: /Deck allocation.*passport verified: Yes/ });
+        action: 'UPDATE_CADET_ONBOARDING', details: /Deck allocation.*Passport: Yes/ });
       await invoke(onboarding.updateChecklist, { params: { id: record.id }, body: {
         passport_verified: true, medical_cert_verified: true, bank_details_verified: true, agreement_signed: true, final_clearance: true,
       }, action: 'COMPLETE_CADET_ONBOARDING', details: /Deck allocation/ });
@@ -316,7 +320,12 @@ test('allocation and master actions appear in Activity Logs', {
       assert.equal(deck.rank_lists[0].admin_remarks_history.length, 2);
       assert.ok(deck.rank_lists[0].admin_remarks_history.some((event) => event.action === 'Reset' && event.remarks === 'Restore score order'));
       assert.ok(deck.rank_lists[0].admin_remarks_history.every((event) => event.action !== 'Unlock'));
-      assert.equal(deck.rank_lists[0].allocations[0].rank_history[0].remarks, 'Review priority');
+      const rankChange = deck.rank_lists[0].allocations[0].rank_history[0];
+      assert.equal(rankChange.remarks, 'Review priority');
+      for (const event of [rankChange, ...deck.rank_lists[0].admin_remarks_history]) {
+        const [stored] = await rows('SELECT UNIX_TIMESTAMP(created_at) AS epoch FROM allocation_rank_history WHERE id=?', [event.id]);
+        assert.equal(event.created_at, new Date(Number(stored.epoch) * 1000).toISOString());
+      }
     });
 
     await t.test('disabling preserves history and releases a cadet for one new active allocation', async () => {

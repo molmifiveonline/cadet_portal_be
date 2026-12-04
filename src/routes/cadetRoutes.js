@@ -11,6 +11,9 @@ const {
   getShortlistStats,
   updateCadet,
   uploadCadetCvTemplate,
+  listCadetCvSubmissions,
+  previewCadetCvSubmission,
+  downloadCadetCvSubmission,
   getCadetPhoto,
   deleteCadet,
 } = require('../controllers/cadetController');
@@ -89,13 +92,18 @@ router.get(
 // Serve cadet photo from DB (no auth needed for <img> tags)
 router.get('/:id/photo', getCadetPhoto);
 
+const viewSubmittedCv = [authMiddleware, blockInstitute(), requirePermission('cadets', 'view')];
+router.get('/:id/cv-submissions', ...viewSubmittedCv, listCadetCvSubmissions);
+router.get('/:id/cv-submissions/:submissionId', ...viewSubmittedCv, previewCadetCvSubmission);
+router.get('/:id/cv-submissions/:submissionId/download', ...viewSubmittedCv, downloadCadetCvSubmission);
+
 router.post(
   '/:id/cv-template-upload',
   authMiddleware,
   allowInstituteOrPermission('cadets', 'edit'),
   requireInstituteCadetOwnership('id'),
   requireInstitutePendingDetailEditAccess('id'),
-  upload.memory.single('file'),
+  upload.memory.fields([{ name: 'file', maxCount: 1 }, { name: 'photo', maxCount: 1 }]),
   uploadCadetCvTemplate,
 );
 

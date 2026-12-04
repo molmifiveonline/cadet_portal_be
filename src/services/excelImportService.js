@@ -31,6 +31,8 @@ const parseExcelFile = (buffer) => {
   });
 
   return {
+    sheetName,
+    firstRow: xlsx.utils.decode_range(sheet['!ref'] || 'A1').s.r,
     rawData,
   };
 };
@@ -40,6 +42,7 @@ const parseExcelWorkbook = (buffer) => {
 
   return workbook.SheetNames.map((sheetName) => ({
     sheetName,
+    firstRow: xlsx.utils.decode_range(workbook.Sheets[sheetName]['!ref'] || 'A1').s.r,
     rawData: xlsx.utils.sheet_to_json(workbook.Sheets[sheetName], {
       header: 1,
       defval: '',
@@ -285,7 +288,7 @@ const getPanamaRowValidationMessage = (cadetData, rowNumber) => {
   return '';
 };
 
-const parsePanamaWorkbookRows = (buffer, courseType, submission) => {
+const parsePanamaWorkbookRows = (buffer, courseType, submission, { collectErrors = false } = {}) => {
   const matchingSheets = parseExcelWorkbook(buffer).filter(({ sheetName, rawData }) =>
     isPanamaCourseSheet(sheetName, rawData, courseType),
   );
@@ -296,6 +299,7 @@ const parsePanamaWorkbookRows = (buffer, courseType, submission) => {
 
   const parsedRows = [];
   const recognizedSheetNames = [];
+  const errors = [];
 
   for (const sheet of matchingSheets) {
     const headerInfo = findPanamaHeaderRow(sheet.rawData);
@@ -312,11 +316,13 @@ const parsePanamaWorkbookRows = (buffer, courseType, submission) => {
         submission,
         headerInfo.layout,
       );
-      const validationMessage = getPanamaRowValidationMessage(parsed.cadetData, i + 1);
+      const rowNumber = i + sheet.firstRow + 1;
+      const validationMessage = getPanamaRowValidationMessage(parsed.cadetData, rowNumber);
       if (validationMessage) {
-        throw new Error(`${sheet.sheetName}: ${validationMessage}`);
+        if (!collectErrors) throw new Error(`${sheet.sheetName}: ${validationMessage}`);
+        errors.push({ sheet: sheet.sheetName, row: rowNumber, message: validationMessage.replace(/^Row \d+: /, '') });
       }
-      parsedRows.push(parsed);
+      parsedRows.push({ ...parsed, sheetName: sheet.sheetName, rowNumber });
     }
   }
 
@@ -332,7 +338,7 @@ const parsePanamaWorkbookRows = (buffer, courseType, submission) => {
     );
   }
 
-  return { rows: parsedRows, sheetNames: recognizedSheetNames };
+  return { rows: parsedRows, sheetNames: recognizedSheetNames, errors };
 };
 
 const validateExcelPhoneFields = (rawData, headers, startRowIndex) => {

@@ -47,9 +47,10 @@ const createOrUpdateMedicalResult = async (medicalData) => {
       medical_date = appointments[0].medical_date;
     }
     if (!medical_time) {
-      medical_time = appointments[0].medical_time;
+      medical_time = appointments[0].medical_time || null;
     }
   }
+  if (medical_time === '') medical_time = null;
 
   const [existing] = await db.query(
     'SELECT id FROM cadet_medical_results WHERE cadet_id = ?',

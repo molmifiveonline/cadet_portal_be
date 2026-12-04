@@ -3,6 +3,7 @@ const { v4: uuidv4 } = require('uuid');
 const {
   WORKFLOW_PHASES,
   DISPLAY_STATUS,
+  getCadetWorkflow,
   hydrateCadetWorkflow,
 } = require('../services/recruitmentWorkflowService');
 const {
@@ -11,6 +12,8 @@ const {
   filterExistingColumns,
   getTableColumns,
 } = require('../services/schemaCompatibilityService');
+const { getInterviewTotal } = require('../services/interviewScoreService');
+const { getAssessmentScore } = require('../services/assessmentScoreService');
 
 const getCadetCompatibility = async () => ({
   hasRollNo: await hasColumn('cadets', 'roll_no'),
@@ -37,7 +40,15 @@ const getInterviewCompatibility = async () => ({
   hasInviteRemark: await hasColumn('interviews', 'invite_remark'),
   hasInviteDocumentLink: await hasColumn('interviews', 'invite_document_link'),
   hasInterviewers: await hasColumn('interviews', 'interviewers'),
+  hasEvaluationParameters: await hasColumn('interviews', 'evaluation_parameters'),
 });
+
+const interviewQueueStatus = "c.status IN ('Interviewed', 'Eligible for Interview', 'Interview Selected', 'Interview Failed')";
+const interviewWorkflowCondition = (hasWorkflowPhase) => hasWorkflowPhase
+  ? `(c.workflow_phase = '${WORKFLOW_PHASES.INTERVIEW}'
+      OR LOWER(COALESCE(iv.final_decision, '')) IN ('selected', 'rejected', 'waitlisted', 'pass', 'fail')
+      OR ${interviewQueueStatus})`
+  : interviewQueueStatus;
 
 const getMedicalCompatibility = async () => ({
   hasFinalDecision: await hasColumn('cadet_medical_results', 'final_decision'),
@@ -61,13 +72,16 @@ const getCadetColumnsSelect = async () => {
   return selectCols.join(', ');
 };
 
-const buildBaseSelect = async () => {
+const buildBaseSelect = async ({ includeInterviewEligibility = false } = {}) => {
   const cadetCompat = await getCadetCompatibility();
   const assessmentCompat = await getAssessmentCompatibility();
   const interviewCompat = await getInterviewCompatibility();
   const medicalCompat = await getMedicalCompatibility();
   const hasCadetDocuments = await hasTable('cadet_documents');
   const cadetCols = await getCadetColumnsSelect();
+  const interviewEligibility = includeInterviewEligibility
+    ? `, CASE WHEN ${interviewWorkflowCondition(cadetCompat.hasWorkflowPhase)} THEN 1 ELSE 0 END AS interview_invite_eligible`
+    : '';
 
   const hasCvSelect = hasCadetDocuments
     ? `EXISTS (
@@ -136,11 +150,12 @@ const buildBaseSelect = async () => {
       ${interviewCompat.hasInterviewers ? 'iv.interviewers' : 'NULL AS interviewers'},
       iv.evaluation_score,
       iv.total_score,
+      ${interviewCompat.hasEvaluationParameters ? 'iv.evaluation_parameters' : 'NULL'} AS interview_evaluation_parameters,
       iv.final_decision AS interview_final_decision,
       iv.remarks AS interview_remarks,
       ${interviewCompat.hasComments ? 'iv.comments AS interview_comments' : 'NULL AS interview_comments'},
       ${interviewCompat.hasInviteRemark ? 'iv.invite_remark' : 'NULL AS interview_invite_remark'},
-      ${interviewCompat.hasInviteDocumentLink ? 'iv.invite_document_link' : 'NULL AS interview_invite_document_link'},
+      ${interviewCompat.hasInviteDocumentLink ? 'iv.invite_document_link' : 'NULL AS interview_invite_document_link'}${interviewEligibility},
       mr.id AS medical_result_id,
       mr.appointment_date AS medical_date,
       mr.appointment_time AS medical_time,
@@ -181,28 +196,37 @@ const canEditPendingDetails = (cadet = {}) => {
 };
 
 const mapCadetRow = (row) => {
-  const cadet = hydrateCadetWorkflow(row);
+  const { interview_evaluation_parameters, ...fields } = row;
+  const cadet = hydrateCadetWorkflow(fields);
+  const { workflow_phase, rejection_stage } = getCadetWorkflow(fields);
+  const assessmentScore = getAssessmentScore(cadet);
   return {
     ...cadet,
+    ...(assessmentScore === null ? {} : { calculated_score: assessmentScore, assessment_score: assessmentScore }),
+    assessment_invite_eligible:
+      ![WORKFLOW_PHASES.MEDICAL, WORKFLOW_PHASES.SELECTED].includes(workflow_phase) &&
+      fields.status !== DISPLAY_STATUS.SELECTED &&
+      (workflow_phase !== WORKFLOW_PHASES.REJECTED || rejection_stage === WORKFLOW_PHASES.ASSESSMENT),
+    total_score: getInterviewTotal(interview_evaluation_parameters, cadet.evaluation_score) ?? cadet.total_score,
     can_edit_pending_details: canEditPendingDetails(cadet),
     has_pending_academic_request: cadet.workflow_result === 'academic_data_collected',
   };
 };
 
-const generateUniqueCadetId = async () => {
+const generateUniqueCadetId = async (connection = db) => {
   const currentYear = new Date().getFullYear();
   const query =
     'SELECT MAX(SUBSTRING_INDEX(cadet_unique_id, "-", -1)) as lastNum FROM cadets WHERE cadet_unique_id LIKE ?';
-  const [rows] = await db.query(query, [`${currentYear}-%`]);
+  const [rows] = await connection.query(query, [`${currentYear}-%`]);
 
   const lastNum = rows[0].lastNum ? parseInt(rows[0].lastNum, 10) : 0;
   const nextNum = String(lastNum + 1).padStart(4, '0');
   return `${currentYear}-${nextNum}`;
 };
 
-const createCadet = async (cadetData) => {
+const createCadet = async (cadetData, connection = db) => {
   const id = uuidv4();
-  const cadetUniqueId = await generateUniqueCadetId();
+  const cadetUniqueId = await generateUniqueCadetId(connection);
 
   const finalData = {
     workflow_phase: WORKFLOW_PHASES.UPLOADED,
@@ -230,7 +254,7 @@ const createCadet = async (cadetData) => {
   const placeholders = fields.map(() => '?').join(', ');
   const values = fields.map((field) => insertData[field]);
 
-  await db.query(
+  await connection.query(
     `INSERT INTO cadets (${fields.join(', ')}) VALUES (${placeholders})`,
     values,
   );
@@ -412,12 +436,7 @@ const getLegacyQueueCondition = (queue) => {
   switch (queue) {
     case 'assessment':
       return {
-        clause: "c.status IN ('Shortlisted', 'Assessment', 'Eligible for Assessment', 'Assessment Failed', 'Interviewed', 'Eligible for Interview', 'Interview Selected', 'Interview Failed')",
-        params: [],
-      };
-    case 'interview':
-      return {
-        clause: "c.status IN ('Interviewed', 'Eligible for Interview', 'Interview Selected', 'Interview Failed')",
+        clause: "(a.id IS NOT NULL OR c.status IN ('Shortlisted', 'Assessment', 'Eligible for Assessment', 'Assessment Failed', 'Interviewed', 'Eligible for Interview', 'Interview Selected', 'Interview Failed'))",
         params: [],
       };
     case 'medical':
@@ -457,7 +476,15 @@ const buildDriveCadetsWhere = async (
     searchColumns.push('c.roll_no LIKE ?');
   }
 
-  if (cadetCompat.hasWorkflowPhase) {
+  if (queue === 'interview') {
+    const savedMarks = ['iv.evaluation_score IS NOT NULL', 'iv.total_score IS NOT NULL'];
+    if (await hasColumn('interviews', 'evaluation_parameters')) {
+      for (const key of ['appearance', 'communication', 'conduct_manners', 'general_questions']) {
+        savedMarks.push(`TRIM(JSON_UNQUOTE(JSON_EXTRACT(iv.evaluation_parameters, '$.${key}'))) REGEXP '^[0-9]+([.][0-9]+)?$'`);
+      }
+    }
+    whereClauses.push(`(${interviewWorkflowCondition(cadetCompat.hasWorkflowPhase)} OR ${savedMarks.join(' OR ')})`);
+  } else if (cadetCompat.hasWorkflowPhase) {
     switch (queue) {
       case 'shortlist':
         whereClauses.push(`(
@@ -469,7 +496,7 @@ const buildDriveCadetsWhere = async (
       case 'assessment':
         whereClauses.push(`(
           c.workflow_phase IN (?, ?, ?)
-          OR LOWER(COALESCE(a.status, '')) IN ('pass', 'fail', 'completed', 'complete', 'assessment completed')
+          OR a.id IS NOT NULL
           OR c.status IN ('Assessment Passed', 'Assessment Failed', 'Assessment Completed')
         )`);
         queryParams.push(
@@ -477,14 +504,6 @@ const buildDriveCadetsWhere = async (
           WORKFLOW_PHASES.ASSESSMENT,
           WORKFLOW_PHASES.INTERVIEW
         );
-        break;
-      case 'interview':
-        whereClauses.push(`(
-          c.workflow_phase = ?
-          OR LOWER(COALESCE(iv.final_decision, '')) IN ('selected', 'rejected', 'waitlisted', 'pass', 'fail')
-          OR c.status IN ('Interviewed', 'Eligible for Interview', 'Interview Selected', 'Interview Failed')
-        )`);
-        queryParams.push(WORKFLOW_PHASES.INTERVIEW);
         break;
       case 'medical':
         whereClauses.push(`(
@@ -557,7 +576,7 @@ const getDriveCadets = async (
     isInstitute = false,
   } = {},
 ) => {
-  const baseSelect = await buildBaseSelect();
+  const baseSelect = await buildBaseSelect({ includeInterviewEligibility: queue === 'interview' });
   const { whereClauses, queryParams } = await buildDriveCadetsWhere(driveId, {
     queue,
     search,
@@ -618,6 +637,53 @@ const getDriveCadetsCount = async (
   );
 
   return total || 0;
+};
+
+const getDriveAssessmentExportCadets = async (driveId, { connection, queue = 'assessment' } = {}) => {
+  const { whereClauses, queryParams } = await buildDriveCadetsWhere(driveId, { queue });
+  const cadetColumns = await getTableColumns('cadets');
+  const academicFields = [
+    'tenth_avg_percentage',
+    'twelfth_pcm_avg_percentage',
+    'twelfth_std_physics',
+    'twelfth_std_chemistry',
+    'twelfth_std_maths',
+    'twelfth_std_english',
+    ...Array.from({ length: 8 }, (_, index) => `imu_sem_${index + 1}_percentage`),
+  ];
+  const academicSelect = academicFields.map((field) =>
+    cadetColumns.has(field) ? `c.${field}` : `NULL AS ${field}`,
+  );
+  const hasInterviewScores = await hasColumn('interviews', 'evaluation_parameters');
+  const hasInterviewers = await hasColumn('interviews', 'interviewers');
+  const hasAssessmentDecision = await hasColumn('assessments', 'mark_for_interview');
+  const hasInterviewDecision = await hasColumn('interviews', 'final_decision');
+
+  const [rows] = await (connection || db).query(
+    `SELECT c.id, c.cadet_unique_id, c.name_as_in_indos_cert, a.id AS assessment_id, iv.id AS interview_id,
+      ${academicSelect.join(', ')},
+      a.ces_test, a.ces_test_2, a.english_test, a.essay_writing_mark,
+      a.remarks AS assessment_remarks, a.status AS assessment_status,
+      ${hasAssessmentDecision ? 'a.mark_for_interview' : 'NULL'} AS mark_for_interview,
+      ${hasInterviewScores ? 'iv.evaluation_parameters' : 'NULL'} AS interview_scores,
+      iv.evaluation_score AS interview_score,
+      ${hasInterviewDecision ? 'iv.final_decision' : 'NULL'} AS interview_final_decision,
+      ${hasInterviewers ? 'iv.interviewers' : 'NULL'} AS interviewers,
+      iv.panel_members AS interview_panel_members,
+      iv.remarks AS interview_remarks
+     FROM cadets c
+     LEFT JOIN assessments a ON c.id = a.cadet_id
+     LEFT JOIN interviews iv ON c.id = iv.cadet_id
+     WHERE ${whereClauses.join(' AND ')}
+     ORDER BY c.created_at DESC, c.id ASC, iv.updated_at DESC, iv.id DESC
+     ${connection ? 'FOR UPDATE' : ''}`,
+    queryParams,
+  );
+  const cadets = new Map();
+  for (const row of rows) {
+    if (!cadets.has(row.id)) cadets.set(row.id, row);
+  }
+  return [...cadets.values()];
 };
 
 const getShortlistedCadets = async (limit = 10, offset = 0, filters = {}) => {
@@ -719,7 +785,7 @@ const getShortlistCountByInstitute = async () => {
   }
 };
 
-const updateCadet = async (id, cadetData) => {
+const updateCadet = async (id, cadetData, connection = db) => {
   const filteredData = await filterExistingColumns('cadets', cadetData);
   const updateFields = [];
   const values = [];
@@ -732,7 +798,7 @@ const updateCadet = async (id, cadetData) => {
   if (updateFields.length === 0) return;
 
   values.push(id);
-  await db.query(`UPDATE cadets SET ${updateFields.join(', ')} WHERE id = ?`, values);
+  await connection.query(`UPDATE cadets SET ${updateFields.join(', ')} WHERE id = ?`, values);
 };
 
 const bulkUpdateCadets = async (ids = [], cadetData = {}) => {
@@ -865,6 +931,7 @@ module.exports = {
   getCadetsByIds,
   getDriveCadets,
   getDriveCadetsCount,
+  getDriveAssessmentExportCadets,
   getShortlistedCadets,
   getShortlistCountByInstitute,
   updateCadet,

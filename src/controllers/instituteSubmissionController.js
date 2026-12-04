@@ -1,4 +1,8 @@
 const instituteDao = require('../dao/instituteDao');
+const db = require('../config/database');
+const { withTransaction } = require('../utils/withTransaction');
+const { warmCache } = require('../services/schemaCompatibilityService');
+const { getEmailValidationMessage } = require('../utils/validationUtils');
 const activityLogDao = require('../dao/activityLogDao');
 const cadetDao = require('../dao/cadetDao');
 const assessmentDao = require('../dao/assessmentDao');
@@ -348,7 +352,7 @@ const getAllSubmissions = async (req, res) => {
 };
 
 // Helper function to parse submission data without importing
-const parseSubmissionData = async (submissionId, driveId = null) => {
+const parseSubmissionData = async (submissionId, driveId = null, { review = false } = {}) => {
   const submission = await instituteDao.getSubmissionById(submissionId);
   if (!submission) throw new Error('Submission not found');
 
@@ -361,18 +365,20 @@ const parseSubmissionData = async (submissionId, driveId = null) => {
 
   if (isPanamaInstitute(institute)) {
     try {
-      const { rows } = parsePanamaWorkbookRows(
+      const { rows, errors } = parsePanamaWorkbookRows(
         submissionFile.file_data,
         submission.course_type,
         submission,
+        { collectErrors: review },
       );
 
       return {
-        cadets: rows.map(({ cadetData, assessmentData }) => {
+        cadets: rows.map(({ cadetData, assessmentData, sheetName, rowNumber }) => {
           if (resolvedDriveId) cadetData.drive_id = resolvedDriveId;
-          return { cadetData, assessmentData };
+          return { cadetData, assessmentData, sheetName, rowNumber };
         }),
         submission,
+        errors,
       };
     } catch (error) {
       error.statusCode = error.statusCode || 400;
@@ -380,14 +386,20 @@ const parseSubmissionData = async (submissionId, driveId = null) => {
     }
   }
 
-  const { rawData } = parseExcelFile(submissionFile.file_data);
+  let workbook;
+  try {
+    workbook = parseExcelFile(submissionFile.file_data);
+  } catch (error) {
+    throw Object.assign(new Error('The submitted Excel file could not be read.'), { statusCode: 400 });
+  }
+  const { rawData, sheetName, firstRow } = workbook;
   const headerKeywords = EXCEL_HEADER_KEYWORDS;
   const headerInfo = findHeaderRow(rawData, headerKeywords);
   if (!headerInfo)
-    throw new Error('Could not identify header row in Excel file');
+    throw Object.assign(new Error('Could not identify the header row in the Excel file.'), { statusCode: 400 });
 
   const { rowIndex: headerRowIndex, headers } = headerInfo;
-  const phoneValidationMessage = validateExcelPhoneFields(
+  const phoneValidationMessage = !review && validateExcelPhoneFields(
     rawData,
     headers,
     headerRowIndex + 1,
@@ -398,7 +410,7 @@ const parseSubmissionData = async (submissionId, driveId = null) => {
     throw error;
   }
 
-  const genderValidationMessage = validateExcelGenderFields(
+  const genderValidationMessage = !review && validateExcelGenderFields(
     rawData,
     headers,
     headerRowIndex + 1,
@@ -410,78 +422,114 @@ const parseSubmissionData = async (submissionId, driveId = null) => {
   }
 
   const cadets = [];
-
+  const errors = [];
   for (let i = headerRowIndex + 1; i < rawData.length; i++) {
     const rowData = rawData[i];
     if (isRowEmpty(rowData)) continue;
+    const rowNumber = i + firstRow + 1;
     try {
       const cadetData = mapRowToCadetData(rowData, headers, submission);
+      if (review) {
+        const messages = [
+          !String(cadetData.name_as_in_indos_cert || '').trim() && 'Cadet name is required.',
+          validateExcelPhoneFields([rowData], headers, 0),
+          validateExcelGenderFields([rowData], headers, 0),
+          getEmailValidationMessage(cadetData.email_id),
+        ].filter(Boolean);
+        for (const message of messages) {
+          errors.push({ sheet: sheetName, row: rowNumber, message: message.replace(/^Row \d+: /, '') });
+        }
+      }
       if (resolvedDriveId) cadetData.drive_id = resolvedDriveId;
-      cadets.push({ cadetData });
+      cadets.push({ cadetData, sheetName, rowNumber });
     } catch (err) {
       console.error('Error parsing row:', i, err);
+      if (review) errors.push({ sheet: sheetName, row: rowNumber, message: 'This row could not be read.' });
     }
   }
-  return { cadets, submission };
+  return { cadets, submission, errors };
 };
 
-// Helper function for import logic
-const processImport = async (id, userId, clientIp, driveId = null) => {
-  const { cadets, submission } = await parseSubmissionData(id, driveId);
-  const resolvedDriveId = driveId || submission?.drive_id || null;
-  const drive = resolvedDriveId
-    ? await recruitmentDriveDao.getRecruitmentDriveById(resolvedDriveId)
-    : null;
-  
-  if (submission.status === SUBMISSION_STATUS.IMPORTED)
-    throw new Error('Submission already imported');
 
-  let successCount = 0;
-  let failedCount = 0;
-
-  for (const cadetImport of cadets) {
-    try {
-      const cadetData = cadetImport.cadetData || cadetImport;
-      if (cadetData.name_as_in_indos_cert) {
-        const cadetId = await cadetDao.createCadet(cadetData);
-        const assessmentData = cadetImport.assessmentData;
-        if (
-          assessmentData &&
-          (assessmentData.ces_test ||
-            assessmentData.english_test ||
-            assessmentData.remarks)
-        ) {
-          await assessmentDao.createOrUpdateAssessment({
-            cadet_id: cadetId,
-            ...assessmentData,
-          });
-        }
-        successCount++;
-      } else {
-        failedCount++;
-      }
-    } catch (err) {
-      console.error('Error importing cadet:', err);
-      failedCount++;
-    }
+const processImport = async (id, userId, clientIp, driveId = null, { review = false } = {}) => {
+  const { cadets, submission, errors } = await parseSubmissionData(id, driveId, { review });
+  const resolvedDriveId = driveId || submission.drive_id;
+  const drive = resolvedDriveId ? await recruitmentDriveDao.getRecruitmentDriveById(resolvedDriveId) : null;
+  if (review && (errors.length || !cadets.length)) {
+    throw Object.assign(new Error('Review the Excel rows before importing.'), {
+      statusCode: 400,
+      errors: errors.length ? errors : [{ message: 'No cadet rows found in the Excel file.' }],
+    });
   }
 
-  await instituteDao.updateSubmissionStatus(id, SUBMISSION_STATUS.IMPORTED);
+  await warmCache();
+  const stats = await withTransaction(db, async (connection) => {
+    const [[current]] = await connection.query(
+      'SELECT status FROM institute_submissions WHERE id = ? FOR UPDATE', [id],
+    );
+    if (!current || current.status !== SUBMISSION_STATUS.UPLOADED) {
+      const message = current?.status === SUBMISSION_STATUS.IMPORTED
+        ? 'Submission already imported'
+        : 'This submission is no longer available for import.';
+      throw Object.assign(new Error(message), { statusCode: 409 });
+    }
+    if (review) {
+      const [[lockedDrive]] = await connection.query(
+        'SELECT status FROM recruitment_drives WHERE id = ? FOR UPDATE', [resolvedDriveId],
+      );
+      if (!lockedDrive || [DRIVE_STATUS.CLOSED, 'Cancelled'].includes(lockedDrive.status)) {
+        throw Object.assign(new Error('This recruitment drive is closed for import.'), { statusCode: 409 });
+      }
+    }
+
+    let success = 0;
+    let failed = 0;
+    for (const { cadetData, assessmentData, sheetName, rowNumber } of cadets) {
+      if (!review) await connection.query('SAVEPOINT cadet_import_row');
+      try {
+        if (!cadetData.name_as_in_indos_cert) throw new Error('Cadet name is required.');
+        const cadetId = await cadetDao.createCadet(cadetData, connection);
+        if (assessmentData?.ces_test || assessmentData?.english_test || assessmentData?.remarks) {
+          await assessmentDao.createOrUpdateAssessment({ cadet_id: cadetId, ...assessmentData }, connection);
+        }
+        success++;
+      } catch (error) {
+        console.error('Error importing cadet:', error.code || error.name);
+        if (review) {
+          const message = error.code === 'ER_DUP_ENTRY'
+            ? 'A cadet record conflicted with this import. Check existing cadets before retrying.'
+            : 'This cadet could not be saved. Check the submitted details and try again.';
+          throw Object.assign(new Error('The import was cancelled and no cadets were saved.'), {
+            statusCode: 422, errors: [{ sheet: sheetName, row: rowNumber, message }],
+          });
+        }
+        await connection.query('ROLLBACK TO SAVEPOINT cadet_import_row');
+        failed++;
+      }
+      if (!review) await connection.query('RELEASE SAVEPOINT cadet_import_row');
+    }
+
+    await instituteDao.updateSubmissionStatus(id, SUBMISSION_STATUS.IMPORTED, connection, success);
+    if (review) {
+      await connection.query(
+        'UPDATE recruitment_drives SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND status IN (?)',
+        [DRIVE_STATUS.SUBMITTED, resolvedDriveId, [DRIVE_STATUS.DRAFT, DRIVE_STATUS.REQUESTED, DRIVE_STATUS.RECEIVED]],
+      );
+    }
+    return { success, failed };
+  });
 
   if (userId) {
-    const submissionLabel =
-      submission?.original_name || submission?.file_name || submission?.id || id;
+    const submissionLabel = submission.original_name || submission.file_name || submission.id || id;
     const driveLabel = drive?.drive_name || resolvedDriveId;
+    const context = driveLabel ? ' for drive ' + driveLabel : '';
     await activityLogDao.createLog(
-      userId,
-      'IMPORT_SUBMISSION',
-      `Imported ${successCount} cadets from submission ${submissionLabel}${
-        driveLabel ? ` for drive ${driveLabel}` : ''
-      }`,
+      userId, 'IMPORT_SUBMISSION',
+      'Imported ' + stats.success + ' cadets from submission ' + submissionLabel + context,
       clientIp,
     );
   }
-  return { success: successCount, failed: failedCount };
+  return stats;
 };
 
 const importSubmission = async (req, res) => {

@@ -12,6 +12,13 @@ const {
   normalizeOptionalScore,
 } = require('../services/assessmentScoreService');
 
+const getEssayFilePath = (filename) => {
+  if (!filename || filename === '.' || filename === '..' || /[/\\:]/.test(filename) || filename.includes('\0')) {
+    return null;
+  }
+  return path.join(__dirname, '../../uploads', filename);
+};
+
 const saveAssessment = async (req, res) => {
   try {
     const { cadet_id } = req.params;
@@ -150,12 +157,12 @@ const downloadEssay = async (req, res) => {
 
     let data = essay.essay_data;
     if (!data) {
-      const filename = essay.essay_name;
-      if (!filename || filename === '.' || filename === '..' || /[/\\]/.test(filename)) {
+      const filePath = getEssayFilePath(essay.essay_name);
+      if (!filePath) {
         return res.status(404).json({ success: false, message: 'Essay not found' });
       }
       try {
-        data = await fs.promises.readFile(path.join(__dirname, '../../uploads', filename));
+        data = await fs.promises.readFile(filePath);
       } catch (error) {
         if (!['ENOENT', 'ENOTDIR'].includes(error.code)) throw error;
         return res.status(404).json({ success: false, message: 'Essay not found' });
@@ -176,6 +183,53 @@ const downloadEssay = async (req, res) => {
       message: 'Internal server error',
       error: error.message,
     });
+  }
+};
+
+const deleteEssay = async (req, res) => {
+  const { cadet_id } = req.params;
+  const { expectedName } = req.query;
+  if (typeof expectedName !== 'string') {
+    return res.status(400).json({ success: false, message: 'The essay file name is required.' });
+  }
+
+  try {
+    const essay = await assessmentDao.deleteAssessmentEssay(cadet_id, expectedName);
+    if (essay?.changed) {
+      return res.status(409).json({
+        success: false,
+        message: 'The essay document changed. Reopen the assessment to see the current file.',
+      });
+    }
+
+    const filePath = essay?.stored_on_disk ? getEssayFilePath(essay.essay_name) : null;
+    if (filePath) {
+      try {
+        await fs.promises.unlink(filePath);
+      } catch (error) {
+        if (!['ENOENT', 'ENOTDIR'].includes(error.code)) {
+          console.error('Failed to remove stored essay file:', error);
+        }
+      }
+    }
+
+    if (essay) {
+      try {
+        await activityLogDao.createLog(
+          req.user.id,
+          'Assessment Essay Deleted',
+          `Deleted the assessment essay for cadet ${cadet_id}.`,
+          req.ip || req.connection.remoteAddress,
+        );
+      } catch (error) {
+        console.error('Failed to log essay deletion:', error);
+      }
+    }
+
+    return res.status(200).json({ success: true, message: 'Essay document deleted.' });
+  } catch (error) {
+    console.error('Error deleting assessment essay:', error);
+    return res.status(500).json({ success: false, message: 'Failed to delete essay document.' });
   }
 };
 
@@ -213,5 +267,6 @@ module.exports = {
   saveAssessment,
   getAssessment,
   downloadEssay,
+  deleteEssay,
   deleteAssessment,
 };

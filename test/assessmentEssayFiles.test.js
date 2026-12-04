@@ -119,9 +119,9 @@ test('essay disk lookup rejects absolute paths, Windows paths and dot names', as
   }
 });
 
-test('a multipart essay upload can be reopened after editing assessment scores without another file', async (t) => {
+test('a saved essay survives score edits and can be deleted without deleting the assessment', async (t) => {
   const state = { row: null };
-  const dao = daoWith({ query: async (sql, values) => {
+  const query = async (sql, values) => {
     if (sql === 'SELECT id FROM cadets WHERE id = ?') return [[{ id: values[0] }]];
     if (sql === 'SELECT id FROM assessments WHERE cadet_id = ?') return [state.row ? [{ id: state.row.id }] : []];
     if (sql.startsWith('INSERT INTO assessments')) {
@@ -134,15 +134,36 @@ test('a multipart essay upload can be reopened after editing assessment scores w
       for (const [index, field] of fields.entries()) state.row[field] = values[index];
       return [{ affectedRows: 1 }];
     }
+    if (sql.includes('FOR UPDATE')) {
+      return [state.row && values[0] === state.row.cadet_id ? [{
+        id: state.row.id,
+        essay_name: state.row.essay_name,
+        stored_on_disk: Number(state.row.essay_data === null),
+      }] : []];
+    }
+    if (sql.includes('SET essay_name = NULL')) {
+      assert.equal(values[0], state.row.id);
+      Object.assign(state.row, { essay_name: null, essay_mime_type: null, essay_data: null });
+      return [{ affectedRows: 1 }];
+    }
     if (sql.includes('FROM assessments')) return [state.row && values[0] === state.row.cadet_id ? [{ ...state.row }] : []];
     throw new Error(`Unexpected query: ${sql}`);
-  } });
+  };
+  const dao = daoWith({
+    query,
+    async getConnection() {
+      return { query, async beginTransaction() {}, async commit() {}, async rollback() {}, release() {} };
+    },
+  });
   const controller = controllerWith(dao);
   const router = load('routes/assessmentRoutes.js', {
     express,
     '../controllers/assessmentController': controller,
     '../middleware/authMiddleware': { authMiddleware(req, _res, next) { req.user = { id: 'admin-1' }; next(); } },
-    '../middleware/permissionMiddleware': { requireSuperAdmin(_req, _res, next) { next(); } },
+    '../middleware/permissionMiddleware': { requireSuperAdmin(req, res, next) {
+      if (req.headers['x-test-role'] === 'Institute') return res.sendStatus(403);
+      next();
+    } },
     '../middleware/instituteOwnershipMiddleware': { requireSuperAdminOrInstituteCadetRead: () => (_req, _res, next) => next() },
     '../middleware/uploadMiddleware': require('../src/middleware/uploadMiddleware'),
   });
@@ -153,10 +174,6 @@ test('a multipart essay upload can be reopened after editing assessment scores w
   });
   t.after(async () => {
     await new Promise(resolve => server.close(resolve));
-    if (state.row?.essay_name) {
-      assert.match(state.row.essay_name, /^[a-f0-9-]+\.pdf$/);
-      await fs.promises.unlink(path.join(__dirname, '../uploads', state.row.essay_name));
-    }
   });
   const base = `http://127.0.0.1:${server.address().port}/api/assessments`;
   const bytes = Buffer.from('%PDF-1.4 actual uploaded essay fixture');
@@ -167,6 +184,9 @@ test('a multipart essay upload can be reopened after editing assessment scores w
   assert.equal(response.status, 200);
   assert.equal(state.row.essay_data, null);
   const storedName = state.row.essay_name;
+  assert.match(storedName, /^[a-f0-9-]+\.pdf$/);
+  const storedPath = path.join(__dirname, '../uploads', storedName);
+  t.after(() => fs.promises.rm(storedPath, { force: true }));
 
   for (const edit of [false, true]) {
     if (edit) {
@@ -189,4 +209,24 @@ test('a multipart essay upload can be reopened after editing assessment scores w
   }
   response = await fetch(`${base}/another-cadet/essay/download`);
   assert.equal(response.status, 404);
+
+  const deleteUrl = `${base}/cadet-1/essay?expectedName=${encodeURIComponent(storedName)}`;
+  response = await fetch(deleteUrl, { method: 'DELETE', headers: { 'x-test-role': 'Institute' } });
+  assert.equal(response.status, 403);
+  response = await fetch(`${base}/cadet-1/essay?expectedName=old.pdf`, { method: 'DELETE' });
+  assert.equal(response.status, 409);
+  assert.equal(state.row.essay_name, storedName);
+
+  response = await fetch(deleteUrl, { method: 'DELETE' });
+  assert.equal(response.status, 200);
+  assert.equal(state.row.english_test, '20');
+  assert.equal(state.row.essay_name, null);
+  await assert.rejects(fs.promises.access(storedPath), { code: 'ENOENT' });
+  assert.equal((await fetch(`${base}/cadet-1/essay/download`)).status, 404);
+  assert.equal((await (await fetch(`${base}/cadet-1`)).json()).data.has_essay, false);
+  assert.equal((await fetch(deleteUrl, { method: 'DELETE' })).status, 200);
+
+  state.row.essay_data = bytes;
+  assert.equal((await fetch(`${base}/cadet-1/essay?expectedName=`, { method: 'DELETE' })).status, 200);
+  assert.equal(state.row.essay_data, null);
 });

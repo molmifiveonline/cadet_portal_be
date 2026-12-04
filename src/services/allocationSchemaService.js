@@ -398,6 +398,7 @@ const ensureAllocationSupport = async () => {
 
   await migrateLegacyVesselTypes();
   await require('./joiningWorkflowSchema').ensureJoiningWorkflow(db, addColumn);
+  await require('./onboardingDocumentSchema').ensureOnboardingDocuments(db, addColumn);
   await seedPermissions();
 };
 

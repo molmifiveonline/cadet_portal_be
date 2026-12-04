@@ -3,11 +3,7 @@ const activityLogDao = require('../dao/activityLogDao');
 const cadetDao = require('../dao/cadetDao');
 const fs = require('fs');
 const path = require('path');
-const {
-  WORKFLOW_PHASES,
-  DISPLAY_STATUS,
-  buildWorkflowUpdate,
-} = require('../services/recruitmentWorkflowService');
+const { buildInterviewOutcomeUpdate } = require('../services/recruitmentWorkflowService');
 
 const uploadsDirectory = path.resolve(__dirname, '../../uploads');
 
@@ -81,7 +77,6 @@ const saveInterview = async (req, res) => {
       remarks,
       comments,
       final_decision,
-      total_score,
     } = req.body;
     const existingAttachments = req.file
       ? await interviewDao.getInterviewAttachments(cadet_id)
@@ -107,7 +102,6 @@ const saveInterview = async (req, res) => {
       remarks,
       comments,
       final_decision,
-      total_score,
     };
 
     const id = await interviewDao.createOrUpdateInterview(interviewData);
@@ -123,37 +117,7 @@ const saveInterview = async (req, res) => {
     const cadetDisplayName =
       cadet?.name_as_in_indos_cert || cadet?.cadet_unique_id || cadet_id;
 
-    // Workflow: selected cadets move to medical, waitlisted stays in interview, rejected becomes terminal
-    const normalizedDecision = String(final_decision || '').toLowerCase();
-    if (normalizedDecision === 'selected') {
-      await cadetDao.updateCadet(
-        cadet_id,
-        buildWorkflowUpdate({
-          phase: WORKFLOW_PHASES.MEDICAL,
-          result: 'queued',
-          status: DISPLAY_STATUS.SELECTED,
-        }),
-      );
-    } else if (normalizedDecision === 'rejected') {
-      await cadetDao.updateCadet(
-        cadet_id,
-        buildWorkflowUpdate({
-          phase: WORKFLOW_PHASES.REJECTED,
-          result: 'failed',
-          rejectionStage: WORKFLOW_PHASES.INTERVIEW,
-          status: DISPLAY_STATUS.REJECTED,
-        }),
-      );
-    } else {
-      await cadetDao.updateCadet(
-        cadet_id,
-        buildWorkflowUpdate({
-          phase: WORKFLOW_PHASES.INTERVIEW,
-          result: normalizedDecision || 'waitlisted',
-          status: DISPLAY_STATUS.INTERVIEWED,
-        }),
-      );
-    }
+    await cadetDao.updateCadet(cadet_id, buildInterviewOutcomeUpdate(final_decision));
 
     await activityLogDao.createLog(
       req.user.id,

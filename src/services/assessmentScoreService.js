@@ -4,14 +4,20 @@ const normalizeOptionalScore = (value) => {
   return value;
 };
 
-const getEffectiveCesScore = (attempt1, attempt2) => {
-  const normalizedAttempt2 = normalizeOptionalScore(attempt2);
-  const selectedAttempt = normalizedAttempt2 === null ? attempt1 : normalizedAttempt2;
-  const score = Number.parseFloat(selectedAttempt);
-  return Number.isFinite(score) ? score : 0;
+const parseScore = (value) => {
+  const score = Number.parseFloat(value);
+  return Number.isFinite(score) ? score : null;
+};
+
+const getAssessmentScore = ({ ces_test, ces_test_2, english_test, essay_writing_mark }) => {
+  const english = parseScore(english_test);
+  const essay = parseScore(essay_writing_mark);
+  const ces = parseScore(normalizeOptionalScore(ces_test_2) ?? ces_test);
+  if (ces === null && english === null && essay === null) return null;
+  return (ces ?? 0) + (english ?? 0) + (essay ?? 0);
 };
 
 module.exports = {
-  getEffectiveCesScore,
+  getAssessmentScore,
   normalizeOptionalScore,
 };
