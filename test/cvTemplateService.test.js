@@ -45,7 +45,7 @@ function fieldRow(sheet, field) {
   return sheet.getRow(cv.fields.findIndex(({ key }) => key === field) + 2);
 }
 
-async function uploadWorkbook(workbook, { archiveFails = false, photo } = {}) {
+async function uploadWorkbook(workbook, { archiveFails = false, photo, instituteId = institute.id } = {}) {
   const controller = { exports: {} };
   const calls = [];
   const archives = [];
@@ -65,7 +65,7 @@ async function uploadWorkbook(workbook, { archiveFails = false, photo } = {}) {
     '../dao/instituteDao': { async getInstituteById() { return institute; } },
     '../dao/cadetDao': {
       async updateCadet(id, data, transaction) {
-        assert.equal(transaction, connection);
+        assert.equal(transaction, workbook ? connection : undefined);
         calls.push({ id, data });
         if (data.photo_path) photoPaths.push(path.join(__dirname, '..', data.photo_path));
       },
@@ -107,14 +107,14 @@ async function uploadWorkbook(workbook, { archiveFails = false, photo } = {}) {
     type() { return this; },
     send(buffer) { this.bytes = buffer; return this; },
   };
-  const buffer = await workbook.xlsx.writeBuffer();
+  const buffer = workbook && await workbook.xlsx.writeBuffer();
   await controller.exports.uploadCadetCvTemplate({
     params: { id: cadet.id },
     cadet: { ...cadet, photo_path: '/uploads/existing.jpg' },
-    user: { id: 'institute-user', role: ROLES.INSTITUTE, instituteId: institute.id },
+    user: { id: 'institute-user', role: ROLES.INSTITUTE, instituteId },
     body: { drive_id: drive.id },
     files: {
-      file: [{ originalname: 'filled.xlsx', buffer }],
+      ...(buffer ? { file: [{ originalname: 'filled.xlsx', buffer }] } : {}),
       ...(photo ? { photo: [photo] } : {}),
     },
     ip: '127.0.0.1',
@@ -240,6 +240,29 @@ test('saves a separate photo to Cadet Profile with the CV submission', async (t)
   assert.equal(calls[0].data.photo_mime_type, 'image/jpeg');
   assert.equal(calls[0].data.photo_data, null);
   assert.deepEqual((await fs.promises.readFile(photoPaths[0])).subarray(0, 3), Buffer.from([0xff, 0xd8, 0xff]));
+});
+
+test('saves a photo by itself without editing CV data or archiving a submission', async (t) => {
+  const { res, calls, archives, events, photoPaths } = await uploadWorkbook(null, { photo: photoUpload });
+  t.after(() => Promise.all(photoPaths.map((filename) => fs.promises.rm(filename, { force: true }))));
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.body.message, 'Profile photo saved.');
+  assert.equal(calls.length, 1);
+  assert.deepEqual(Object.keys(calls[0].data).sort(), ['photo_data', 'photo_mime_type', 'photo_name', 'photo_path']);
+  assert.equal(calls[0].data.photo_name, 'portrait.png');
+  assert.match(calls[0].data.photo_path, /^\/uploads\/[a-f0-9-]+\.jpg$/);
+  assert.equal(archives.length, 0);
+  assert.deepEqual(events, []);
+});
+
+test('rejects a submission with no files and a photo sent by another institute', async () => {
+  const empty = await uploadWorkbook(null);
+  assert.equal(empty.res.statusCode, 400);
+  assert.equal(empty.calls.length, 0);
+  const forbidden = await uploadWorkbook(null, { photo: photoUpload, instituteId: 'another-institute' });
+  assert.equal(forbidden.res.statusCode, 403);
+  assert.equal(forbidden.calls.length, 0);
+  assert.equal(forbidden.photoPaths.length, 0);
 });
 
 test('rejects a non-image or oversized photo before saving the CV or touching the profile', async () => {

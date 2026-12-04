@@ -598,21 +598,20 @@ const previewCadetPhoto = async (req, res) => {
 };
 
 const uploadCadetCvTemplate = async (req, res) => {
+  const file = req.files?.file?.[0];
+  const photo = req.files?.photo?.[0];
   try {
     const { id } = req.params;
-    const file = req.files?.file?.[0];
-    const photo = req.files?.photo?.[0];
-
-    if (!file) {
-      return res.status(400).json({ message: 'Excel file is required' });
+    if (!file && !photo) {
+      return res.status(400).json({ message: 'Choose an Excel CV, a profile photo, or both.' });
     }
 
     const isExcelFile =
-      file.originalname?.toLowerCase().endsWith('.xlsx') ||
-      file.mimetype ===
+      file?.originalname?.toLowerCase().endsWith('.xlsx') ||
+      file?.mimetype ===
         'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
 
-    if (!isExcelFile) {
+    if (file && !isExcelFile) {
       return res.status(400).json({
         message: 'Please upload the completed .xlsx pending details template.',
       });
@@ -631,15 +630,28 @@ const uploadCadetCvTemplate = async (req, res) => {
       }
     }
 
-    if (photo) validateCadetPhotoSize(photo);
-
-    const institute = await instituteDao.getInstituteById(existingCadet.institute_id);
-    const fileBuffer = file.buffer;
-    const requestedDriveId = req.body.drive_id || req.body.driveId;
+    const requestedDriveId = req.body?.drive_id || req.body?.driveId;
     const driveId = existingCadet.drive_id || requestedDriveId;
     if (existingCadet.drive_id && requestedDriveId && requestedDriveId !== existingCadet.drive_id) {
       return res.status(400).json({ message: 'The selected cadet belongs to a different recruitment drive.' });
     }
+
+    if (!file) {
+      await withCadetPhoto(photo, (profilePhoto) => cadetDao.updateCadet(id, profilePhoto));
+      if (req.user?.id) {
+        await activityLogDao.createLog(
+          req.user.id,
+          'UPDATE_CADET_PHOTO',
+          `Updated the profile photo for cadet ${existingCadet.name_as_in_indos_cert || existingCadet.cadet_unique_id || id}`,
+          req.ip || req.connection.remoteAddress,
+        );
+      }
+      return res.json({ success: true, message: 'Profile photo saved.' });
+    }
+
+    if (photo) validateCadetPhotoSize(photo);
+    const institute = await instituteDao.getInstituteById(existingCadet.institute_id);
+    const fileBuffer = file.buffer;
     const { errors, data, assessmentData, requiredFields } = await parseCadetCvTemplate(fileBuffer, {
       cadet: existingCadet,
       driveId,
@@ -704,7 +716,7 @@ const uploadCadetCvTemplate = async (req, res) => {
     console.error('Upload Cadet CV Template Error:', error);
     res.status(500).json({
       success: false,
-      message: 'Error processing cadet pending details template',
+      message: file ? 'Error processing cadet pending details template' : 'Could not save the cadet profile photo.',
       error: error.message,
     });
   }
