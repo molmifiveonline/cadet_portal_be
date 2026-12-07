@@ -334,23 +334,35 @@ const CV_PREVIEW_SECTIONS = {
   'Assessment': /^(?:ces_test|english_test|remarks)$/,
 };
 
+const buildCvSections = (fields, readValue) => {
+  const sections = {};
+  fields.forEach((field, index) => {
+    const value = normalizeCellValue(readValue(field, index));
+    const group = Object.entries(CV_PREVIEW_SECTIONS)
+      .find(([, matches]) => matches.test(field.key))?.[0] || 'Basic Details';
+    (sections[group] ||= []).push({
+      label: field.label,
+      value: value instanceof Date ? formatExcelDateForDb(value) : normalizeComparable(value),
+    });
+  });
+  return Object.entries(sections).map(([title, fields]) => ({ title, fields }));
+};
+
 const previewCadetCvTemplate = async (buffer) => {
   const workbook = new ExcelJS.Workbook();
   await workbook.xlsx.load(buffer);
   const metadata = readMetadata(workbook);
   const config = getCvTemplateConfig(metadata.uploadType, metadata.templateVersion);
   const sheet = workbook.getWorksheet(DATA_SHEET_NAME) || workbook.worksheets[0];
-  const sections = {};
-  config.fields.forEach(({ key, label }, index) => {
-    const value = normalizeCellValue(sheet.getCell(index + 2, 2).value);
-    const group = Object.entries(CV_PREVIEW_SECTIONS)
-      .find(([, matches]) => matches.test(key))?.[0] || 'Basic Details';
-    (sections[group] ||= []).push({
-      label,
-      value: value instanceof Date ? formatExcelDateForDb(value) : normalizeComparable(value),
-    });
-  });
-  return Object.entries(sections).map(([title, fields]) => ({ title, fields }));
+  return buildCvSections(config.fields, (_field, index) => sheet.getCell(index + 2, 2).value);
+};
+
+const getCurrentCadetCvSections = (cadet) => {
+  const config = getCvTemplateConfig(cadet.institute_upload_type);
+  const templateKeys = new Set(config.fields.map(({ key }) => key));
+  const extraFields = OTHER_FIELD_DEFINITIONS.filter(({ key }) => !templateKeys.has(key));
+  const exportFields = [...config.fields, ...extraFields].filter(({ key }) => key !== 'roll_no');
+  return buildCvSections(exportFields, (field) => getFieldValue(field, cadet));
 };
 
 const parseCadetCvTemplate = async (buffer, { cadet, driveId, institute }) => {
@@ -486,5 +498,6 @@ module.exports = {
   getCvTemplateConfig,
   generateCadetCvTemplate,
   previewCadetCvTemplate,
+  getCurrentCadetCvSections,
   parseCadetCvTemplate,
 };

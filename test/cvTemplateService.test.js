@@ -18,6 +18,7 @@ const cadet = {
   ...Object.fromEntries(cv.requiredFields.map((key) => [key, '90'])),
   id: 'cadet-1',
   cadet_unique_id: '2026-0001',
+  roll_no: 'A-123',
   institute_id: institute.id,
   drive_id: drive.id,
   name_as_in_indos_cert: 'Example Cadet',
@@ -64,6 +65,8 @@ async function uploadWorkbook(workbook, { archiveFails = false, photo, institute
     '../services/schemaCompatibilityService': { async warmCache() {} },
     '../dao/instituteDao': { async getInstituteById() { return institute; } },
     '../dao/cadetDao': {
+      async getCadetById(id) { return id === cadet.id ? cadet : null; },
+      async getCadetPhoto(id) { return id === cadet.id ? { photo_data: pngPhoto } : null; },
       async updateCadet(id, data, transaction) {
         assert.equal(transaction, workbook ? connection : undefined);
         calls.push({ id, data });
@@ -293,6 +296,20 @@ test('archives the exact uploaded workbook, previews submitted fields and scopes
   assert.deepEqual(res.bytes, buffer);
   await controller.downloadCadetCvSubmission({ params: { ...req.params, id: 'different-cadet' } }, res);
   assert.equal(res.statusCode, 404);
+});
+
+test('provides the current profile fields and photo for the CV PDF', async () => {
+  const { res, controller } = await uploadWorkbook(null);
+  res.statusCode = 200;
+  await controller.getCurrentCadetCv({ params: { id: cadet.id } }, res);
+  assert.equal(res.statusCode, 200);
+  const profile = res.body.data;
+  assert.equal(profile.cadetId, cadet.cadet_unique_id);
+  assert.match(profile.photo, /^data:image\/jpeg;base64,/);
+  const fields = profile.sections.flatMap(({ fields }) => fields);
+  assert.ok(!fields.some(({ label }) => label === 'Roll No'));
+  assert.equal(fields.find(({ label }) => label === 'Current Address').value, cadet.address);
+  assert.equal(fields.find(({ label }) => label === 'INDoS Number').value, cadet.indos_number);
 });
 
 test('rolls back the profile and cleans up the new photo when the original CV cannot be archived', async () => {

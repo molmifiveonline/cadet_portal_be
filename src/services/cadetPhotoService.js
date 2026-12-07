@@ -78,8 +78,7 @@ async function rasterizeSvg(buffer) {
   }
 }
 
-async function normalizeCadetPhoto(file) {
-  validateCadetPhotoSize(file);
+async function renderCadetPhoto(file) {
   const { formats, ImageMagick, MagickReadSettings, MagickGeometry, MagickColors, MagickFormat } = await getImageEngine();
   const settings = new MagickReadSettings({ frameIndex: 0, frameCount: 1 });
   const render = (image) => {
@@ -116,6 +115,27 @@ async function normalizeCadetPhoto(file) {
   }
 }
 
+async function normalizeCadetPhoto(file) {
+  validateCadetPhotoSize(file);
+  return renderCadetPhoto(file);
+}
+
+async function readCadetUploadPhoto(photoPath) {
+  if (!photoPath) return null;
+  const pathname = URL.canParse(photoPath, 'http://localhost')
+    ? new URL(photoPath, 'http://localhost').pathname
+    : '';
+  const filename = /^\/uploads\/([a-z0-9_-]+\.[a-z0-9]+)$/i.exec(pathname)?.[1];
+  if (!filename) return null;
+  try {
+    const buffer = await fs.readFile(path.join(uploadDirectory, filename));
+    return { buffer, originalname: filename };
+  } catch (error) {
+    if (error.code === 'ENOENT') return null;
+    throw error;
+  }
+}
+
 async function withCadetPhoto(file, save) {
   if (!file) return save({});
   const jpeg = await normalizeCadetPhoto(file);
@@ -138,4 +158,4 @@ async function withCadetPhoto(file, save) {
   }
 }
 
-module.exports = { CadetPhotoError, normalizeCadetPhoto, validateCadetPhotoSize, withCadetPhoto };
+module.exports = { CadetPhotoError, normalizeCadetPhoto, validateCadetPhotoSize, withCadetPhoto, readCadetUploadPhoto, renderCadetPhoto };

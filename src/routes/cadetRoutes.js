@@ -13,6 +13,7 @@ const {
   previewCadetPhoto,
   uploadCadetCvTemplate,
   listCadetCvSubmissions,
+  getCurrentCadetCv,
   previewCadetCvSubmission,
   downloadCadetCvSubmission,
   getCadetPhoto,
@@ -103,6 +104,7 @@ router.get(
 router.get('/:id/photo', getCadetPhoto);
 
 const viewSubmittedCv = [authMiddleware, blockInstitute(), requirePermission('cadets', 'view')];
+router.get('/:id/cv-profile', ...viewSubmittedCv, getCurrentCadetCv);
 router.get('/:id/cv-submissions', ...viewSubmittedCv, listCadetCvSubmissions);
 router.get('/:id/cv-submissions/:submissionId', ...viewSubmittedCv, previewCadetCvSubmission);
 router.get('/:id/cv-submissions/:submissionId/download', ...viewSubmittedCv, downloadCadetCvSubmission);

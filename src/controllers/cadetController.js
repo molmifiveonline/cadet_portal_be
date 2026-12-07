@@ -25,8 +25,8 @@ const {
   validateExcelPhoneFields,
   validateExcelGenderFields,
 } = require('../services/excelImportService');
-const { parseCadetCvTemplate, previewCadetCvTemplate } = require('../services/cvTemplateService');
-const { CadetPhotoError, normalizeCadetPhoto, validateCadetPhotoSize, withCadetPhoto } = require('../services/cadetPhotoService');
+const { parseCadetCvTemplate, previewCadetCvTemplate, getCurrentCadetCvSections } = require('../services/cvTemplateService');
+const { CadetPhotoError, normalizeCadetPhoto, validateCadetPhotoSize, withCadetPhoto, readCadetUploadPhoto, renderCadetPhoto } = require('../services/cadetPhotoService');
 const {
   getEmailValidationMessage,
   getPhoneValidationMessage,
@@ -727,6 +727,37 @@ const listCadetCvSubmissions = async (req, res) => {
   res.set('Cache-Control', 'private, no-store').json({ data: submissions });
 };
 
+const getCurrentCadetCv = async (req, res) => {
+  const cadet = await cadetDao.getCadetById(req.params.id);
+  if (!cadet) return res.status(404).json({ message: 'Cadet not found' });
+
+  let source = await readCadetUploadPhoto(cadet.photo_path);
+  if (!source) {
+    const previousPhoto = await cadetDao.getCadetPhoto(cadet.id);
+    if (previousPhoto) source = { buffer: previousPhoto.photo_data };
+  }
+  let photo = null;
+  if (source) {
+    try {
+      const jpeg = await renderCadetPhoto(source);
+      photo = `data:image/jpeg;base64,${jpeg.toString('base64')}`;
+    } catch (error) {
+      if (!(error instanceof CadetPhotoError)) throw error;
+    }
+  }
+
+  return res.set('Cache-Control', 'private, no-store').json({
+    data: {
+      name: cadet.name_as_in_indos_cert,
+      cadetId: cadet.cadet_unique_id || cadet.id,
+      institute: cadet.institute_name,
+      sections: getCurrentCadetCvSections(cadet),
+      photo,
+      photoUnavailable: Boolean(!photo && (source || cadet.photo_path)),
+    },
+  });
+};
+
 const previewCadetCvSubmission = async (req, res) => {
   const submission = await cadetCvSubmissionDao.findFile(req.params.id, req.params.submissionId);
   if (!submission) return res.status(404).json({ message: 'Submitted CV not found' });
@@ -807,6 +838,7 @@ module.exports = {
   previewCadetPhoto,
   uploadCadetCvTemplate,
   listCadetCvSubmissions,
+  getCurrentCadetCv,
   previewCadetCvSubmission,
   downloadCadetCvSubmission,
   getCadetPhoto,
