@@ -293,7 +293,7 @@ const ensureAllocationSupport = async () => {
   );
   for (const list of draftAutoLists) {
     await db.query(
-      `UPDATE allocations SET current_rank=NULL WHERE rank_list_id=? AND is_active=1`,
+      `UPDATE allocations SET current_rank=NULL,updated_at=updated_at WHERE rank_list_id=? AND is_active=1`,
       [list.id],
     );
     const [rankedAllocations] = await db.query(
@@ -305,7 +305,7 @@ const ensureAllocationSupport = async () => {
       [list.id],
     );
     for (let index = 0; index < rankedAllocations.length; index += 1) {
-      await db.query(`UPDATE allocations SET current_rank=? WHERE id=?`, [
+      await db.query(`UPDATE allocations SET current_rank=?,updated_at=updated_at WHERE id=?`, [
         index + 1,
         rankedAllocations[index].id,
       ]);

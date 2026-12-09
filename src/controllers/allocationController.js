@@ -40,9 +40,56 @@ const allocationActivityLabel = async (connection, allocationId) => {
   return `${item.name_as_in_indos_cert} (${item.cadet_unique_id || allocationId}) in ${item.department} allocation ${item.allocation_number}`;
 };
 
+const cycleCountsSql = `SELECT ac.id, ac.allocation_number, ac.allocation_year, ac.created_at,
+    ac.department, ac.deleted_at, MAX(rl.status) AS rank_list_status,
+    COUNT(a.id) AS candidate_count,
+    COUNT(CASE WHEN a.allocation_status='Allocated' OR a.secondary_allocation_status='Allocated' THEN 1 END) AS allocated_count
+  FROM allocation_cycles ac
+  JOIN allocation_rank_lists rl ON rl.cycle_id=ac.id
+  LEFT JOIN allocations a ON a.rank_list_id=rl.id AND a.is_active=1
+  GROUP BY ac.id`;
+
+const getCycleListFilters = ({ search, department, status }) => {
+  const clauses = ['1=1'];
+  const params = [];
+  const term = typeof search === 'string' ? search.trim().toLowerCase() : '';
+  if (term) {
+    clauses.push(`(LOCATE(?, LOWER(cycle.allocation_number)) > 0
+      OR LOCATE(?, CAST(cycle.allocation_year AS CHAR)) > 0
+      OR LOCATE(?, LOWER(cycle.department)) > 0)`);
+    params.push(term, term, term);
+  }
+  if (['Deck', 'Engine'].includes(department)) {
+    clauses.push('cycle.department = ?');
+    params.push(department);
+  }
+  if (['Draft', 'In Progress', 'Finalized', 'Disabled'].includes(status)) {
+    clauses.push(`(CASE
+      WHEN cycle.deleted_at IS NOT NULL THEN 'Disabled'
+      WHEN cycle.rank_list_status = 'Finalized' THEN 'Finalized'
+      WHEN cycle.candidate_count > 0 THEN 'In Progress'
+      ELSE 'Draft'
+    END) = ?`);
+    params.push(status);
+  }
+  return { sql: clauses.join(' AND '), params };
+};
+
 const listCycles = async (req, res) => {
   try {
-    const [rows] = await db.query(
+    const query = req.query || {};
+    const paginated = ['page', 'limit', 'search', 'status', 'department'].some((key) => Object.hasOwn(query, key));
+    const limit = Math.max(1, Math.min(100, Number.parseInt(query.limit, 10) || 12));
+    const page = Math.min(Math.floor(Number.MAX_SAFE_INTEGER / limit), Math.max(1, Number.parseInt(query.page, 10) || 1));
+    const { sql: filterSql, params } = getCycleListFilters(query);
+    const pageJoin = paginated ? `JOIN (
+        SELECT cycle.id FROM (${cycleCountsSql}) cycle
+        WHERE ${filterSql}
+        ORDER BY cycle.allocation_year DESC, cycle.created_at DESC, cycle.id DESC
+        LIMIT ? OFFSET ?
+      ) requested_cycles ON requested_cycles.id=ac.id` : '';
+
+    const results = db.query(
       `SELECT ac.*,
         UNIX_TIMESTAMP(ac.deleted_at) AS deleted_at_epoch,
         COALESCE(MAX(NULLIF(TRIM(CONCAT_WS(' ',du.first_name,du.last_name)),'')),MAX(du.email),ac.deleted_by) AS deleted_by_name,
@@ -65,20 +112,68 @@ const listCycles = async (req, res) => {
         ) THEN a.id END) AS informed_count,
         COUNT(DISTINCT CASE WHEN a.is_active=1 AND o.status='Onboarded' THEN a.id END) AS onboarded_count
        FROM allocation_cycles ac
+       ${pageJoin}
        LEFT JOIN users du ON du.id=ac.deleted_by
        JOIN allocation_rank_lists rl ON rl.cycle_id=ac.id
        LEFT JOIN allocations a ON a.rank_list_id=rl.id
        LEFT JOIN joining_plans jp ON jp.allocation_id=a.id
        LEFT JOIN onboarding o ON o.allocation_id=a.id
-       GROUP BY ac.id ORDER BY ac.allocation_year DESC, ac.created_at DESC`,
+       GROUP BY ac.id ORDER BY ac.allocation_year DESC, ac.created_at DESC, ac.id DESC`,
+      paginated ? [...params, limit, (page - 1) * limit] : [],
     );
-    res.json({ success: true, data: rows.map(({ deleted_at_epoch, ...row }) => ({ ...row, deleted_at: unixTimestampToIso(deleted_at_epoch) })) });
+    const totals = paginated ? db.query(
+      `SELECT COUNT(CASE WHEN ${filterSql} THEN 1 END) AS total,
+        COUNT(CASE WHEN cycle.deleted_at IS NULL THEN 1 END) AS enabledCount,
+        COALESCE(SUM(CASE WHEN cycle.deleted_at IS NULL THEN cycle.candidate_count ELSE 0 END),0) AS candidates,
+        COALESCE(SUM(CASE WHEN cycle.deleted_at IS NULL THEN cycle.allocated_count ELSE 0 END),0) AS allocated,
+        COUNT(CASE WHEN cycle.deleted_at IS NULL AND cycle.rank_list_status='Finalized' THEN 1 END) AS finalizedLists
+       FROM (${cycleCountsSql}) cycle`,
+      params,
+    ) : null;
+    const [[rows], metadata] = await Promise.all([results, totals]);
+    const data = rows.map(({ deleted_at_epoch, ...row }) => ({ ...row, deleted_at: unixTimestampToIso(deleted_at_epoch) }));
+    if (!metadata) return res.json({ success: true, data });
+
+    const [[{ total, enabledCount, candidates, allocated, finalizedLists }]] = metadata;
+    return res.json({
+      success: true,
+      data,
+      page,
+      limit,
+      total: Number(total),
+      summary: {
+        enabledCount: Number(enabledCount),
+        candidates: Number(candidates),
+        allocated: Number(allocated),
+        finalizedLists: Number(finalizedLists),
+      },
+    });
   } catch (error) { errorResponse(res, error); }
 };
 
 const hydrateCycle = async (cycleId) => {
   const [cycles] = await db.query(
     `SELECT ac.*,UNIX_TIMESTAMP(ac.deleted_at) AS deleted_at_epoch,
+      UNIX_TIMESTAMP(ac.created_at) AS created_at_epoch,
+      GREATEST(
+        COALESCE(UNIX_TIMESTAMP(ac.updated_at), UNIX_TIMESTAMP(ac.created_at), 0),
+        (SELECT GREATEST(
+          COALESCE(MAX(UNIX_TIMESTAMP(rl.updated_at)), 0),
+          COALESCE(MAX(UNIX_TIMESTAMP(a.updated_at)), 0),
+          COALESCE(MAX(UNIX_TIMESTAMP(s.updated_at)), 0)
+         ) FROM allocation_rank_lists rl
+         LEFT JOIN allocations a ON a.rank_list_id=rl.id
+         LEFT JOIN allocation_score_entries s ON s.allocation_id=a.id
+         WHERE rl.cycle_id=ac.id),
+        (SELECT GREATEST(
+          COALESCE(MAX(UNIX_TIMESTAMP(jp.updated_at)), 0),
+          COALESCE(MAX(UNIX_TIMESTAMP(cm.created_at)), 0)
+         ) FROM allocation_rank_lists rl
+         JOIN allocations a ON a.rank_list_id=rl.id
+         JOIN joining_plans jp ON jp.allocation_id=a.id
+         LEFT JOIN allocation_communications cm ON cm.joining_plan_id=jp.id
+         WHERE rl.cycle_id=ac.id)
+      ) AS last_updated_at_epoch,
       COALESCE(NULLIF(TRIM(CONCAT_WS(' ',du.first_name,du.last_name)),''),du.email,ac.deleted_by) AS deleted_by_name,
       (SELECT COUNT(*) FROM joining_plans jp
        JOIN allocations a ON a.id=jp.allocation_id
@@ -91,8 +186,7 @@ const hydrateCycle = async (cycleId) => {
      FROM allocation_cycles ac LEFT JOIN users du ON du.id=ac.deleted_by WHERE ac.id=?`, [cycleId],
   );
   if (!cycles[0]) throw httpError(404, 'Allocation cycle not found');
-  cycles[0].deleted_at = unixTimestampToIso(cycles[0].deleted_at_epoch);
-  delete cycles[0].deleted_at_epoch;
+  const { created_at_epoch, last_updated_at_epoch, deleted_at_epoch, ...cycle } = cycles[0];
   const [lists] = await db.query(
       `SELECT rl.*, COALESCE(f.name, 'Assessment Types') AS formula_name, COALESCE(f.version, 1) AS formula_version
      FROM allocation_rank_lists rl LEFT JOIN score_formula_templates f ON f.id=rl.formula_template_id
@@ -177,7 +271,13 @@ const hydrateCycle = async (cycleId) => {
     }
     list.allocations = allocations;
   }
-  return { ...cycles[0], rank_lists: lists };
+  return {
+    ...cycle,
+    created_at: unixTimestampToIso(created_at_epoch),
+    last_updated_at: unixTimestampToIso(last_updated_at_epoch || null),
+    deleted_at: unixTimestampToIso(deleted_at_epoch),
+    rank_lists: lists,
+  };
 };
 
 const getCycle = async (req, res) => {
