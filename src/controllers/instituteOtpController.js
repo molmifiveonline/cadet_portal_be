@@ -1,3 +1,4 @@
+const { randomBytes, randomInt } = require('node:crypto');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const instituteDao = require('../dao/instituteDao');
@@ -6,6 +7,7 @@ const {
   JWT_SECRET,
   JWT_EXPIRE,
   ROLES,
+  BCRYPT_SALT_ROUNDS,
   INSTITUTE_OTP_EXPIRY_MINUTES,
 } = require('../config/constants');
 const activityLogDao = require('../dao/activityLogDao');
@@ -44,9 +46,12 @@ const requestInstituteOtp = async (req, res) => {
       return res.status(403).json({ message: 'Your access has expired. Please contact MOLMI admin.' });
     }
 
-    // Generate 6-digit OTP
-    const otp = Math.floor(100000 + Math.random() * 900000).toString();
-    const hashedOtp = await bcrypt.hash(otp, 10);
+    const otp = String(randomInt(100000, 1000000));
+    // Supply the salt directly so bcrypt does not have to generate it at runtime.
+    const saltBytes = randomBytes(16);
+    const rounds = String(BCRYPT_SALT_ROUNDS).padStart(2, '0');
+    const salt = `$2b$${rounds}$${bcrypt.encodeBase64(saltBytes, saltBytes.length)}`;
+    const hashedOtp = await bcrypt.hash(otp, salt);
     const expiresAt = new Date();
     expiresAt.setMinutes(expiresAt.getMinutes() + INSTITUTE_OTP_EXPIRY_MINUTES);
 
